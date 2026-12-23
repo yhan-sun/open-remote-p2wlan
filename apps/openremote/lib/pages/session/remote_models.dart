@@ -92,12 +92,18 @@ StreamFormat preferredStreamFormat({
   );
 }
 
+const _streamFallbackFrameRates = [45, 15];
+
 int streamDisplayFrameRate(int localLimit, int? remoteMilliHz) {
   if (remoteMilliHz == null || remoteMilliHz <= 0 || remoteMilliHz >= localLimit * 1000 - 500) {
     return localLimit;
   }
-  return const [240, 200, 188, 165, 144, 120, 90, 75, 60, 45, 30, 15]
-      .firstWhere((rate) => rate * 1000 <= remoteMilliHz + 500, orElse: () => 15);
+  final rates = [...sessionFrameRates.reversed, ..._streamFallbackFrameRates]
+    ..sort((a, b) => b.compareTo(a));
+  return rates.firstWhere(
+    (rate) => rate * 1000 <= remoteMilliHz + 500,
+    orElse: () => 15,
+  );
 }
 
 String streamResolutionLabel(Size? fixed, S s, {Size? current}) {

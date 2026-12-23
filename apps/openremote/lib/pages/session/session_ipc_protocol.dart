@@ -625,6 +625,7 @@ class SessionSharedState {
     this.fullScreenShortcut = 'fn F',
     this.preferredBitrate,
     this.preferredStreamLimit,
+    this.preferredFps,
     this.smooth = true,
     this.remoteWindowsAvailable = false,
     this.openWindowCount = 0,
@@ -687,6 +688,7 @@ class SessionSharedState {
   final String fullScreenShortcut;
   final int? preferredBitrate;
   final Size? preferredStreamLimit;
+  final int? preferredFps;
   final bool smooth;
   final bool remoteWindowsAvailable;
   final int openWindowCount;
@@ -750,6 +752,8 @@ class SessionSharedState {
     bool clearPreferredBitrate = false,
     Size? preferredStreamLimit,
     bool clearPreferredStreamLimit = false,
+    int? preferredFps,
+    bool clearPreferredFps = false,
     bool? smooth,
     bool? remoteWindowsAvailable,
     int? openWindowCount,
@@ -802,6 +806,7 @@ class SessionSharedState {
     preferredStreamLimit: clearPreferredStreamLimit
         ? null
         : (preferredStreamLimit ?? this.preferredStreamLimit),
+    preferredFps: clearPreferredFps ? null : (preferredFps ?? this.preferredFps),
     smooth: smooth ?? this.smooth,
     remoteWindowsAvailable: remoteWindowsAvailable ?? this.remoteWindowsAvailable,
     openWindowCount: openWindowCount ?? this.openWindowCount,
@@ -855,6 +860,7 @@ class SessionSharedState {
     'preferredBitrate': ?preferredBitrate,
     if (preferredStreamLimit != null) 'preferredStreamLimitW': preferredStreamLimit!.width,
     if (preferredStreamLimit != null) 'preferredStreamLimitH': preferredStreamLimit!.height,
+    'preferredFps': ?preferredFps,
     'smooth': smooth,
     'remoteWindowsAvailable': remoteWindowsAvailable,
     'openWindowCount': openWindowCount,
@@ -938,6 +944,7 @@ class SessionSharedState {
       preferredBitrate: (raw['preferredBitrate'] as num?)?.toInt(),
       preferredStreamLimit:
           limW != null && limH != null && limW > 0 && limH > 0 ? Size(limW, limH) : null,
+      preferredFps: (raw['preferredFps'] as num?)?.toInt(),
       smooth: raw['smooth'] != false,
       remoteWindowsAvailable: raw['remoteWindowsAvailable'] == true,
       openWindowCount: (raw['openWindowCount'] as num?)?.toInt() ?? 0,
@@ -993,6 +1000,7 @@ class SessionSharedState {
       other.fullScreenShortcut == fullScreenShortcut &&
       other.preferredBitrate == preferredBitrate &&
       other.preferredStreamLimit == preferredStreamLimit &&
+      other.preferredFps == preferredFps &&
       other.smooth == smooth &&
       other.remoteWindowsAvailable == remoteWindowsAvailable &&
       other.openWindowCount == openWindowCount &&
@@ -1044,6 +1052,7 @@ class SessionSharedState {
     fullScreenShortcut,
     preferredBitrate,
     preferredStreamLimit,
+    preferredFps,
     smooth,
     remoteWindowsAvailable,
     openWindowCount,
@@ -1280,6 +1289,9 @@ class SessionCommand {
 
   factory SessionCommand.setVideoCodec(String codec) =>
       SessionCommand('cmd.quality.codec', {'codec': codec});
+
+  factory SessionCommand.setFps(int? fps) =>
+      SessionCommand('cmd.quality.fps', fps == null ? const {'auto': true} : {'fps': fps});
 
   factory SessionCommand.setSmooth(bool on) =>
       SessionCommand('cmd.quality.smooth', {'on': on});

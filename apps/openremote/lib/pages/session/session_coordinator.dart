@@ -208,6 +208,9 @@ class SessionCoordinator extends ChangeNotifier {
   Size? _preferredStreamLimit;
   Size? get preferredStreamLimit => _preferredStreamLimit;
 
+  int? _preferredFps;
+  int? get preferredFps => _preferredFps;
+
   // --- Microphone ---
   bool _micAvailable = false;
   bool get micAvailable => _micAvailable;
@@ -334,6 +337,8 @@ class SessionCoordinator extends ChangeNotifier {
         preferences.read<int>('lastNonZeroVolume')?.clamp(1, 100) ?? _lastNonZeroVolume;
     _preferredBitrate = preferences.read<int>('bitrate') ?? _preferredBitrate;
     _preferredStreamLimit = readStreamResolution(preferences.read<String>('streamLimit'));
+    final fps = preferences.read<int>('fps') ?? 0;
+    _preferredFps = fps > 0 ? fps : null;
     _smooth = preferences.read<bool>('smooth') ?? _smooth;
     final inputUid = preferences.read<String>('microphoneInputUid');
     if (inputUid != null && inputUid.isNotEmpty) _micInputUid = inputUid;
@@ -444,6 +449,13 @@ class SessionCoordinator extends ChangeNotifier {
   void setPreferredStreamLimit(Size? limit) {
     _preferredStreamLimit = limit;
     preferences.write('streamLimit', limit == null ? 'auto' : resolutionLabel(limit));
+    onMenuCloseRequested?.call();
+    _publishStates();
+  }
+
+  void setPreferredFps(int? fps) {
+    _preferredFps = fps;
+    preferences.write('fps', fps ?? 0);
     onMenuCloseRequested?.call();
     _publishStates();
   }
@@ -839,6 +851,10 @@ class SessionCoordinator extends ChangeNotifier {
           onMenuCloseRequested?.call();
           onSetVideoCodec?.call(codec);
         }
+      case 'cmd.quality.fps':
+        setPreferredFps(
+          command.args['auto'] == true ? null : (command.args['fps'] as num?)?.toInt(),
+        );
       case 'cmd.quality.smooth':
         setSmooth(command.args['on'] == true);
       case 'cmd.display.select':
@@ -1037,6 +1053,7 @@ class SessionCoordinator extends ChangeNotifier {
       fullScreenShortcut: fullScreenShortcut,
       preferredBitrate: _preferredBitrate,
       preferredStreamLimit: _preferredStreamLimit,
+      preferredFps: _preferredFps,
       smooth: _smooth,
       remoteWindowsAvailable: remoteWindows.available,
       openWindowCount: remoteWindows.streams.length,

@@ -770,7 +770,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
             preferredBitrate: _coordinator.preferredBitrate,
             preferredLimit: _coordinator.preferredStreamLimit,
             smooth: _coordinator.smooth,
-            preferredFps: _displayFrameRate(context),
+            preferredFps: _coordinator.preferredFps ?? _displayFrameRate(context),
             security: _coordinator.security,
             unlock: _coordinator.unlock,
             displays: _coordinator.displays,

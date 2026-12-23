@@ -1159,6 +1159,13 @@ class SessionWindowShellState extends State<SessionWindowShell> {
               },
               screenPixels: widget.screenPixels ?? shared.sharedStats.native,
               savedResolution: shared.preferredStreamLimit,
+              preferredFps: shared.preferredFps,
+              onFps: (fps) {
+                closeMenu();
+                unawaited(
+                  widget.client.dispatch(SessionCommand.setFps(fps)),
+                );
+              },
               onResolution: (limit) {
                 closeMenu();
                 unawaited(

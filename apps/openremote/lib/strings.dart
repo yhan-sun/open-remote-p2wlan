@@ -976,6 +976,7 @@ class S {
   String get latency => _t('网络延迟', 'Latency');
   String get decodeAndTexture => _t('解码 / 新纹理', 'Decode / texture');
   String get frameRate => _t('帧率', 'Frame rate');
+  String get automaticFrameRate => _t('自动（跟随显示刷新率）', 'Automatic (follow display refresh)');
   String get bandwidth => _t('带宽', 'Bandwidth');
   String get loss => _t('丢包', 'Loss');
   String get channel => _t('加速通道', 'Channel');

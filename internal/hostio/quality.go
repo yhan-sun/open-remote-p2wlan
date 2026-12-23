@@ -279,14 +279,24 @@ func ValidQualityRequest(m QualityMessage) bool {
 		m.Bitrate >= MinVideoBitrate && m.Bitrate <= MaxVideoBitrate
 }
 
+// SupportedVideoFPS is the bounded set of frame rates the host accepts, in
+// descending order so a sender can pick the highest supported rate not above
+// its display source cadence.
+var SupportedVideoFPS = []int{240, 200, 188, 165, 144, 120, 90, 75, 60, 45, 30, 15}
+
 // ValidVideoFormat is intentionally a small, interoperable, bounded set.
 func ValidVideoFormat(m QualityMessage) bool {
 	if m.Kind != "set-video" || !ValidQualityID(m.ID) {
 		return false
 	}
-	switch m.FPS {
-	case 15, 30, 45, 60, 75, 90, 120, 144, 165, 188, 200, 240:
-	default:
+	validFPS := false
+	for _, fps := range SupportedVideoFPS {
+		if m.FPS == fps {
+			validFPS = true
+			break
+		}
+	}
+	if !validFPS {
 		return false
 	}
 	w, h := m.LimitWidth, m.LimitHeight

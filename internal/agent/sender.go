@@ -20,7 +20,7 @@ func capSenderFPS(requested, source int) int {
 	if source <= 0 || requested <= source {
 		return requested
 	}
-	for _, fps := range []int{240, 200, 188, 165, 144, 120, 90, 75, 60, 45, 30, 15} {
+	for _, fps := range hostio.SupportedVideoFPS {
 		if fps <= source {
 			return fps
 		}

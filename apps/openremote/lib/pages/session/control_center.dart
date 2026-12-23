@@ -228,6 +228,8 @@ class RemoteQualityMenu {
     this.savedResolution,
     required this.onCodec,
     required this.onBitrate,
+    this.preferredFps,
+    this.onFps,
     this.displayChanging = false,
     this.smooth,
     this.onSmooth,
@@ -238,6 +240,8 @@ class RemoteQualityMenu {
   final Size? screenPixels, savedResolution;
   final ValueChanged<String> onCodec;
   final ValueChanged<int?> onBitrate;
+  final int? preferredFps;
+  final ValueChanged<int?>? onFps;
   final bool displayChanging;
   final bool? smooth;
   final ValueChanged<bool>? onSmooth;
@@ -287,6 +291,26 @@ class RemoteQualityMenu {
             ]),
         ],
       ),
+      if (onFps case final onFps?) ...[
+        ORMenuItem(
+          label: s.frameRate,
+          shortcut: preferredFps == null ? s.auto : '$preferredFps fps',
+          enabled: !busy,
+          children: [
+            ORMenuItem(
+              label: s.automaticFrameRate,
+              checked: preferredFps == null,
+              onTap: () => onFps(null),
+            ),
+            for (final fps in sessionFrameRates.reversed)
+              ORMenuItem(
+                label: '$fps fps',
+                checked: preferredFps == fps,
+                onTap: () => onFps(fps),
+              ),
+          ],
+        ),
+      ],
       const ORMenuDivider(),
       ORMenuItem(
         label: s.videoCodec,
