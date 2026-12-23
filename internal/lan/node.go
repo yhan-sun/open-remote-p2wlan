@@ -34,7 +34,6 @@ import (
 
 	"github.com/pepedd864/open-remote/internal/devicetools"
 	"github.com/pepedd864/open-remote/internal/signal/proto"
-	"github.com/wlynxg/anet"
 )
 
 const MobileOrigin = "openremote://local-network-v1"
@@ -83,28 +82,31 @@ type identity struct {
 	token string
 }
 type node struct {
-	replies    map[string]chan json.RawMessage
-	ctx        context.Context
-	self       Device
-	cert       tls.Certificate
-	hostToken  string
-	mu         sync.Mutex
-	address    map[string]string
-	peers      map[string]identity
-	visible    bool
-	active     map[net.Conn]string
-	pending    map[string]chan bool
-	pairSlot   chan struct{}
-	lastPrompt time.Time
-	usage      string
-	desktop    *desktopSession
-	switching  bool
-	workers    map[string]chan *worker
-	terminals  map[string]chan *worker
-	automatic  map[string]bool
-	outMu      sync.Mutex
-	send       func(event)
-	allowed    func(net.IP) bool
+	replies     map[string]chan json.RawMessage
+	ctx         context.Context
+	self        Device
+	cert        tls.Certificate
+	hostToken   string
+	mu          sync.Mutex
+	address     map[string]string
+	peers       map[string]identity
+	visible     bool
+	active      map[net.Conn]string
+	pending     map[string]chan bool
+	pairSlot    chan struct{}
+	lastPrompt  time.Time
+	usage       string
+	desktop     *desktopSession
+	switching   bool
+	workers     map[string]chan *worker
+	terminals   map[string]chan *worker
+	automatic   map[string]bool
+	outMu       sync.Mutex
+	send        func(event)
+	allowed     func(net.IP) bool
+	trustMu     sync.Mutex
+	p2wlanNets  []*net.IPNet
+	p2wlanPeers map[string]bool
 }
 
 func token() string          { b := make([]byte, 30); rand.Read(b); return "lan:" + hex.EncodeToString(b) }
@@ -139,13 +141,13 @@ func newNode(ctx context.Context, cmd command, send func(event)) (*node, error) 
 		active:    make(map[net.Conn]string),
 		pending:   make(map[string]chan bool),
 		pairSlot:  make(chan struct{}, 1),
-		allowed:   onLink,
 		workers:   make(map[string]chan *worker),
 		replies:   make(map[string]chan json.RawMessage),
 		automatic: make(map[string]bool),
 		terminals: make(map[string]chan *worker),
 	}
 	n.self.Pin = hex.EncodeToString(key.Public().(ed25519.PublicKey))
+	n.allowed = n.linkAllowed
 	for _, role := range []string{"host", "files", "terminal"} {
 		n.workers[role] = make(chan *worker)
 	}
@@ -155,24 +157,6 @@ func newNode(ctx context.Context, cmd command, send func(event)) (*node, error) 
 		}
 	}
 	return n, nil
-}
-func onLink(ip net.IP) bool {
-	if ip.To4() == nil || !(ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
-		return false
-	}
-	ifaces, _ := anet.Interfaces()
-	for _, i := range ifaces {
-		if i.Flags&net.FlagUp == 0 || i.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
-			continue
-		}
-		addrs, _ := anet.InterfaceAddrsByInterface(&i)
-		for _, a := range addrs {
-			if nw, ok := a.(*net.IPNet); ok && nw.Contains(ip) && !nw.IP.Equal(ip) {
-				return true
-			}
-		}
-	}
-	return false
 }
 func (n *node) peer(id string) (identity, bool) {
 	n.mu.Lock()
@@ -239,11 +223,15 @@ func (n *node) track(w *wire, id string) bool {
 	return true
 }
 func (n *node) dial(address string, fn func(*wire) error) error {
+	return n.dialWithTimeout(address, 3*time.Second, fn)
+}
+
+func (n *node) dialWithTimeout(address string, timeout time.Duration, fn func(*wire) error) error {
 	addr, e := netip.ParseAddrPort(address)
 	if e != nil || addr.Port() == 0 || !addr.Addr().Is4() || !n.allowed(net.IP(addr.Addr().AsSlice())) {
 		return errDenied
 	}
-	d := net.Dialer{Timeout: 3 * time.Second, KeepAlive: 10 * time.Second}
+	d := net.Dialer{Timeout: timeout, KeepAlive: 10 * time.Second}
 	c, e := d.DialContext(n.ctx, "tcp4", addr.String())
 	if e != nil {
 		return e
@@ -322,7 +310,11 @@ func (n *node) serve(c net.Conn) error {
 	})
 }
 func (n *node) discover(cmd command) error {
-	return n.dial(cmd.Address, func(w *wire) error {
+	return n.discoverWithTimeout(cmd, 3*time.Second)
+}
+
+func (n *node) discoverWithTimeout(cmd command, timeout time.Duration) error {
+	return n.dialWithTimeout(cmd.Address, timeout, func(w *wire) error {
 		if w.pin == n.self.Pin || cmd.Kind == "pair" && w.pin != cmd.Device.Pin {
 			return errDenied
 		}
@@ -507,9 +499,22 @@ func run(parent context.Context, in io.Reader, out io.Writer, allowHost bool) er
 	defer svc.Close()
 	go svc.Serve(local)
 	port := 0
+	fixedPort, err := configuredLANPort()
+	if err != nil {
+		return err
+	}
 	slots := make(chan struct{}, 32)
 	if allowHost && init.Host {
-		l, err := net.Listen("tcp4", "0.0.0.0:0")
+		listen := "0.0.0.0:0"
+		if fixedPort > 0 {
+			listen = fmt.Sprintf("0.0.0.0:%d", fixedPort)
+		}
+		l, err := net.Listen("tcp4", listen)
+		if err != nil && listen != "0.0.0.0:0" {
+			// Keep LAN mode usable with an ephemeral port when the
+			// configured port is already taken.
+			l, err = net.Listen("tcp4", "0.0.0.0:0")
+		}
 		if err != nil {
 			return err
 		}
@@ -542,6 +547,9 @@ func run(parent context.Context, in io.Reader, out io.Writer, allowHost bool) er
 	n.emit(event{"kind": "ready", "port": port, "origin": origin, "token": n.hostToken, "bindings": bindings})
 	if allowHost && runtime.GOOS == "windows" {
 		go n.browseLocal(slots)
+	}
+	if fixedPort > 0 {
+		go n.scanVirtual(fixedPort)
 	}
 	for scan.Scan() {
 		var cmd command
