@@ -191,9 +191,7 @@ class SessionViewportManager {
         final contentW = math.min(960.0, math.max(560.0, 560.0 * aspect));
         final contentH = (contentW / aspect).clamp(320.0, 680.0);
         final id = 'display:$slot';
-        final label = tile != null
-            ? (ms.labels[tile.id] ?? '屏幕 ${slot + 1}')
-            : '屏幕 ${slot + 1}';
+        final label = coordinator.displayLabel(slot, tile?.id);
         desired[id] = DesiredViewportWindow(
           viewportId: id,
           kind: ViewportKind.display,

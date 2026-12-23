@@ -43,12 +43,12 @@ class _StatusOverlay extends StatelessWidget {
     final title =
         update?.label ??
         switch (phase) {
-          RemotePhase.switching => reconnectLabel,
+          RemotePhase.switching => s.reconnectingSession,
           RemotePhase.connecting =>
-            reconnecting ? s.reconnectingSession : '正在连接 $deviceName…',
-          RemotePhase.waiting => '等待 $deviceName 同意…',
-          RemotePhase.failed => connectionMessage(error ?? '连接失败'),
-          RemotePhase.ended => error ?? '远程连接已结束',
+            reconnecting ? s.reconnectingSession : s.connectingTo(deviceName),
+          RemotePhase.waiting => s.waitingForApproval(deviceName),
+          RemotePhase.failed => connectionMessage(error ?? s.remoteFailed, s),
+          RemotePhase.ended => error ?? s.remoteEnded,
           RemotePhase.streaming => '',
         };
     return ColoredBox(
@@ -115,11 +115,11 @@ class _StatusOverlay extends StatelessWidget {
                   spacing: ORSpace.md,
                   runSpacing: ORSpace.sm,
                   children: [
-                    _ChipButton(label: '退出', onTap: onExit),
-                    if (detail != null || error != null && connectionMessage(error!) != error)
-                      _ChipButton(label: '详情', onTap: () => showConnectionDetail(context, detail ?? error!)),
+                    _ChipButton(label: s.exitRemote, onTap: onExit),
+                    if (detail != null || error != null && connectionMessage(error!, s) != error)
+                      _ChipButton(label: s.details, onTap: () => showConnectionDetail(context, detail ?? error!)),
                     _ChipButton(
-                      label: retryLabel ?? '重试',
+                      label: retryLabel ?? s.retry,
                       primary: true,
                       onTap: onRetry,
                     ),

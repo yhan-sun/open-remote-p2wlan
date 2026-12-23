@@ -67,7 +67,8 @@ class SessionCoordinator extends ChangeNotifier {
     );
     streamStalls = StreamStallMonitor(foreground: foreground ?? () => true);
 
-    multiScreen.device = deviceName.trim().isEmpty ? '远程设备' : deviceName;
+    multiScreen.strings = _strings;
+    multiScreen.device = deviceName.trim().isEmpty ? _strings().remoteDevice : deviceName;
     multiScreen.deviceKey = preferences.windowKey;
     multiScreen.saveLayout = (value) => preferences.write('displayWindows', value);
     multiScreen.onScreenStats = (slot, streamStats) {
@@ -154,6 +155,12 @@ class SessionCoordinator extends ChangeNotifier {
   // --- Session & connection state ---
   RemoteTarget? _remote;
   RemoteTarget? get remote => _remote;
+  S get strings => _strings();
+
+  String displayLabel(int slot, String? displayId) =>
+      (displayId == null ? null : multiScreen.labels[displayId]) ??
+      _strings().physicalDisplayNumber(slot + 1);
+
   bool get isLive => _remote != null;
   bool get viewOnly => _remote?.mode == 'view';
 
@@ -739,9 +746,7 @@ class SessionCoordinator extends ChangeNotifier {
       final slot = int.tryParse(viewportId.substring('display:'.length)) ?? -1;
       final tile = multiScreen.tiles.where((t) => t.slot == slot).firstOrNull;
       final displayId = tile?.id;
-      final label = displayId != null
-          ? (multiScreen.labels[displayId] ?? '屏幕 ${slot + 1}')
-          : '屏幕 ${slot + 1}';
+      final label = displayLabel(slot, displayId);
       final stream = streamStatsFor(viewportId);
       return WindowViewportState(
         viewportId: viewportId,

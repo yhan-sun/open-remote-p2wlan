@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:openremote_native/openremote_native.dart';
 
 import 'desktop_layout.dart';
+import '../../strings.dart';
 import 'session_ipc_protocol.dart';
 
 enum MultiScreenMode { single, split, merged }
@@ -143,6 +144,7 @@ class SessionMultiScreen extends ChangeNotifier {
   String? lang;
   int? profile;
   Map<String, String> labels = {};
+  S Function()? strings;
   String? restoreLayout;
   void Function(String)? saveLayout;
   int? rtt;
@@ -378,7 +380,9 @@ class SessionMultiScreen extends ChangeNotifier {
           'epoch': epoch,
           'titles': {
             for (final t in tiles)
-              '${t.slot}': labels[t.id] ?? '屏幕 ${t.slot + 1}',
+              '${t.slot}': labels[t.id] ??
+                  (strings?.call().physicalDisplayNumber(t.slot + 1) ??
+                      'Display ${t.slot + 1}'),
           },
           'numbers': {
             for (final t in tiles) '${t.slot}': layout.ids.indexOf(t.id) + 1,

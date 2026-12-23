@@ -578,7 +578,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
     }
     if (!_coordinator.connecting) return null;
     if (_coordinator.phase == RemotePhase.switching) {
-      return ReconnectOverlay(badgeKey: _hdrReconnect);
+      return ReconnectOverlay(badgeKey: _hdrReconnect, label: S.of(context).reconnectingSession);
     }
     final s = S.of(context);
     final ended =
@@ -589,12 +589,12 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       wallpaper: widget.wallpaper,
       seed: widget.seed,
       label: switch (_coordinator.phase) {
-        RemotePhase.switching => reconnectLabel,
+        RemotePhase.switching => s.reconnectingSession,
         RemotePhase.waiting => _coordinator.remote?.isAssist == true
             ? s.waitingApproval
             : s.connectingStatus,
         RemotePhase.failed =>
-          connectionMessage(_coordinator.problem ?? s.remoteFailed),
+          connectionMessage(_coordinator.problem ?? s.remoteFailed, s),
         RemotePhase.ended => _coordinator.problem ?? s.remoteEnded,
         _ =>
           widget.connection.generation > 0
@@ -612,7 +612,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
     final rawProblem = _coordinator.problem;
     final detail =
         _remoteKey.currentState?.recoveryDetail ??
-        (rawProblem != null && connectionMessage(rawProblem) != rawProblem
+        (rawProblem != null && connectionMessage(rawProblem, s) != rawProblem
             ? rawProblem
             : null);
     final close = ORButton(
@@ -630,7 +630,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
         close,
         if (detail != null)
           ORButton(
-            label: '详情',
+            label: s.details,
             size: ORButtonSize.small,
             onPressed: () => showConnectionDetail(context, detail),
           ),

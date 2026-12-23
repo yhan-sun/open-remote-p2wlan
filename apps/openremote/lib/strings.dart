@@ -874,6 +874,25 @@ class S {
   String get waitingApproval =>
       _t('等待对方接受', 'Waiting for the other side to accept');
   String get remoteFailed => _t('连接失败', 'Connection failed');
+  String get connectionDetails => _t('连接详情', 'Connection details');
+  String get connHostNoDesktop => _t('被控端没有可用的桌面，请先在电脑上登录', 'The remote computer has no interactive desktop. Sign in on it first');
+  String get connHostClosing => _t('被控端的上一次远程连接还没有完全结束，请稍后重试', 'The previous remote session is still closing. Try again shortly');
+  String get connHostLayout => _t('被控端无法读取显示器布局', 'The remote computer could not read its display layout');
+  String get connHostService => _t('被控端的系统服务已断开，请重试', 'The remote system service disconnected. Try again');
+  String get connHostScreenPermission => _t('被控端没有录屏权限，请在电脑上允许', 'Screen Recording is not allowed on the remote computer');
+  String get connHostEncoder => _t('被控端无法启动视频编码器', 'The remote computer could not start the video encoder');
+  String get connHostCapture => _t('被控端无法采集屏幕画面', 'The remote computer could not capture the screen');
+  String get connNoPath => _t('没有找到可用的直连或中继路径', 'No direct or relay path is available');
+  String connHostError(String raw) => _t('被控端出错：$raw', 'Remote host error: $raw');
+  String get connHostDisconnected => _t('被控端出错，连接已断开', 'The remote computer reported an error; disconnected');
+  String get connTurnDisabled => _t('服务器没有开启中转，请关闭“优先使用中转线路”后重试', 'Relay is disabled on the server. Turn off "Prefer relay" and try again');
+  String get connSessionExpired => _t('登录已失效，请重新登录', 'Sign-in expired. Sign in again');
+  String get connCertificate => _t('无法验证服务器证书，请检查服务器地址和系统时间', 'Could not verify the server certificate. Check the server address and system time');
+  String get connIncomingBusy => _t('其他设备正在控制这台电脑', 'Another device is controlling this computer');
+  String get connServerFull => _t('服务器连接数已满，请稍后再试', 'The server is full. Try again later');
+  String get connServerUnavailable => _t('服务器暂时不可用，请稍后再试', 'The server is temporarily unavailable. Try again later');
+  String get connDns => _t('无法解析服务器地址，请检查网络连接', 'Could not resolve the server address. Check the network');
+  String get connFailed => _t('连接失败，请检查网络和服务器地址', 'Connection failed. Check the network and server address');
   String get remoteEnded => _t('远程连接已结束', 'The remote session has ended');
   String get close => _t('关闭', 'Close');
   // Incoming requests
@@ -976,7 +995,13 @@ class S {
   String get latency => _t('网络延迟', 'Latency');
   String get decodeAndTexture => _t('解码 / 新纹理', 'Decode / texture');
   String get frameRate => _t('帧率', 'Frame rate');
+  String get frameRateLimit => _t('帧率上限', 'Frame rate cap');
+  String get frameRateCapHint => _t('实际帧率仍受被控端刷新率和带宽限制', 'Still limited by the remote display refresh rate and bandwidth');
   String get automaticFrameRate => _t('自动（跟随显示刷新率）', 'Automatic (follow display refresh)');
+  String get details => _t('详情', 'Details');
+  String get remoteDevice => _t('远程设备', 'Remote device');
+  String connectingTo(String name) => _t('正在连接 $name…', 'Connecting to $name…');
+  String waitingForApproval(String name) => _t('等待 $name 同意…', 'Waiting for $name to approve…');
   String get bandwidth => _t('带宽', 'Bandwidth');
   String get loss => _t('丢包', 'Loss');
   String get channel => _t('加速通道', 'Channel');

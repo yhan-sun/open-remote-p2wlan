@@ -293,7 +293,8 @@ class RemoteQualityMenu {
       ),
       if (onFps case final onFps?) ...[
         ORMenuItem(
-          label: s.frameRate,
+          label: s.frameRateLimit,
+          detail: s.frameRateCapHint,
           shortcut: preferredFps == null ? s.auto : '$preferredFps fps',
           enabled: !busy,
           children: [
