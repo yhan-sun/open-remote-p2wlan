@@ -195,7 +195,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 1600));
 
       expect(find.byType(ORLoadingState), findsOneWidget);
-      expect(find.text('正在连接终端…'), findsOneWidget);
+      expect(find.text('Connecting terminal…'), findsOneWidget);
     });
   });
 
