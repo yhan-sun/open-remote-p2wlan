@@ -1071,8 +1071,8 @@ class S {
   String get sendShortcuts =>
       _t('发送系统快捷键到被控端', 'Send system shortcuts to remote');
   String get sendShortcutsHint => _t(
-    '对方画面获得键盘焦点时，系统快捷键和 Caps Lock 会传给被控端。可在「配置快捷键」中设置例外。',
-    'System shortcuts and Caps Lock go to the remote while its picture has keyboard focus. Set exceptions in "Configure shortcuts".',
+    '鼠标位于对方画面内时，系统快捷键（如切换应用）和 Caps Lock 会传给被控端；鼠标移出画面后由本机处理。可在「配置快捷键」中设置例外。',
+    'System shortcuts (such as app switching) and Caps Lock go to the remote while the pointer is inside its picture. Outside the picture they stay on this device. Set exceptions in "Configure shortcuts".',
   );
   String get configShortcuts => _t('配置快捷键', 'Configure shortcuts');
   String get mouse => _t('鼠标', 'Mouse');

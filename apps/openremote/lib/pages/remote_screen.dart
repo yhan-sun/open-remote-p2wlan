@@ -291,6 +291,10 @@ class RemoteScreenState extends State<RemoteScreen>
   // Remote host cursor shape applied to the local OS hardware cursor.
   bool _pointerInsidePicture = false;
   bool _remoteCursorApplied = false;
+  // The pointer is over the remote picture, not the letterbox/toolbar/other
+  // display. System shortcuts follow this position: inside goes to the remote,
+  // outside stays local.
+  bool _pointerOverPicture = false;
   String? _remoteCursorKey;
   ({
     Uint8List bytes,
@@ -1169,21 +1173,25 @@ class RemoteScreenState extends State<RemoteScreen>
                 children: [
                   Positioned.fromRect(
                     rect: picture,
-                    child: TapRegion(
-                      behavior: HitTestBehavior.opaque,
-                      onTapInside: (_) {
-                        if (viewer != null && _video != null) {
+                    child: MouseRegion(
+                      onEnter: (_) => _setPointerOverPicture(true),
+                      onExit: (_) => _setPointerOverPicture(false),
+                      child: TapRegion(
+                        behavior: HitTestBehavior.opaque,
+                        onTapInside: (_) {
+                          if (viewer != null && _video != null) {
+                            _initialFocusDone = true;
+                            _focus.requestFocus();
+                          }
+                        },
+                        onTapOutside: (_) {
                           _initialFocusDone = true;
-                          _focus.requestFocus();
-                        }
-                      },
-                      onTapOutside: (_) {
-                        _initialFocusDone = true;
-                        _focus.unfocus();
-                      },
-                      child: viewer != null && (_video != null || _held != null)
-                          ? _pictureOutput(viewer)
-                          : const SizedBox.expand(),
+                          _focus.unfocus();
+                        },
+                        child: viewer != null && (_video != null || _held != null)
+                            ? _pictureOutput(viewer)
+                            : const SizedBox.expand(),
+                      ),
                     ),
                   ),
                   if (widget.remoteWindows?.mainPaused == true)

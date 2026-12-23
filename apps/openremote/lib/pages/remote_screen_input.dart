@@ -38,13 +38,22 @@ extension _RemoteScreenInput on RemoteScreenState {
     _updateHook();
   }
 
+  /// System shortcuts follow the mouse position, not only keyboard focus:
+  /// inside the remote picture they go to the remote, outside they stay
+  /// local (for example the local app switcher).
   bool get _wantsHook =>
       mounted &&
       widget.sendShortcuts &&
       _control &&
       _viewer != null &&
       _video != null &&
-      _focus.hasFocus;
+      _pointerOverPicture;
+
+  void _setPointerOverPicture(bool inside) {
+    if (_pointerOverPicture == inside) return;
+    _pointerOverPicture = inside;
+    _updateHook();
+  }
 
   /// Takes or lets go of system shortcuts as the conditions change.
   void _updateHook() {
@@ -155,6 +164,9 @@ extension _RemoteScreenInput on RemoteScreenState {
       _video != null;
 
   void _pointer(PointerEvent e) {
+    if (!_box.isEmpty) {
+      _setPointerOverPicture(_picture(_box).contains(e.localPosition));
+    }
     final viewer = _viewer;
     if (viewer == null || !_canUsePointer) return;
     _last = e.localPosition;
