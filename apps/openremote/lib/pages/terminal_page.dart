@@ -156,6 +156,7 @@ class _TerminalPageState extends State<TerminalPage>
     sessionId: widget.sessionId,
     history: widget.history,
     waitForScreen: widget.openWindow == null,
+    strings: () => mounted ? S.of(context) : S.ofSystem,
   );
   win.WebviewController? _edge;
   StreamSubscription<dynamic>? _messages;
@@ -573,7 +574,10 @@ class _TerminalPageState extends State<TerminalPage>
         'relayOnly': target.relayOnly,
       });
     } catch (_) {
-      _sessions.receive({'kind': 'error', 'error': S.ofSystem.termTerminalComponentFailed});
+      _sessions.receive({
+        'kind': 'error',
+        'error': (mounted ? S.of(context) : S.ofSystem).termTerminalComponentFailed,
+      });
       offline();
     } finally {
       _connecting = false;

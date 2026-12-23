@@ -1407,16 +1407,17 @@ class _SessionWindowAppState extends State<SessionWindowApp> {
         }
       });
     }
+    final windowS = S.forLanguage(_lang);
     await OpenRemoteNative.configureWindow(
       title: _isViewport
           ? (widget.arguments['title'] as String? ?? _name)
           : _isTerminal
-          ? (widget.arguments['terminalName'] as String? ?? S.ofSystem.termRemoteTerminal)
+          ? (widget.arguments['terminalName'] as String? ?? windowS.termRemoteTerminal)
           : _isNotifications
-          ? S.ofSystem.messageCenter
+          ? windowS.messageCenter
           : _isFiles
-          ? '${S.ofSystem.fileTransfer} · $_name'
-          : '$_name - ${S.ofSystem.appName}',
+          ? '${windowS.fileTransfer} · $_name'
+          : '$_name - ${windowS.appName}',
       width: _isViewport
           ? ((widget.arguments['width'] as num?)?.toDouble() ?? 880)
           : _isTerminal
@@ -1475,7 +1476,7 @@ class _SessionWindowAppState extends State<SessionWindowApp> {
       profile: _nativeProfile ?? ORPlatformProfile.detect(),
       child: MaterialApp(
         navigatorKey: _navigator,
-        title: _isNotifications ? S.ofSystem.messageCenter : _name,
+        title: _isNotifications ? S.forLanguage(_lang).messageCenter : _name,
         debugShowCheckedModeBanner: false,
         theme: ORTheme.build(brightness: Brightness.light, accent: _accent),
         darkTheme: ORTheme.build(brightness: Brightness.dark, accent: _accent),

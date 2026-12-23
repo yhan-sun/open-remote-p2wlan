@@ -1188,8 +1188,8 @@ void main() {
     await event({'kind': 'error', 'error': problem});
     expect(pending, findsNothing);
     expect(find.text('Remote displays unavailable'), findsOneWidget);
-    expect(find.text('被控端没有可用的桌面，请先在电脑上登录'), findsOneWidget);
-    expect(find.text('详情'), findsOneWidget);
+    expect(find.text('The remote computer has no interactive desktop. Sign in on it first'), findsOneWidget);
+    expect(find.text('Details'), findsOneWidget);
     expect(find.text(problem), findsNothing);
     expect(find.descendant(of: display, matching: find.text(problem)), findsNothing);
     expect(tester.takeException(), isNull);

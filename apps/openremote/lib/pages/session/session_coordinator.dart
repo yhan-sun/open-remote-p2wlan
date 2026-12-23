@@ -64,7 +64,7 @@ class SessionCoordinator extends ChangeNotifier {
       preferences: preferences,
       macHost: _remote?.platform == 'macos',
       onNotice: onDisplayNotice,
-    );
+    )..strings = () => _strings();
     streamStalls = StreamStallMonitor(foreground: foreground ?? () => true);
 
     multiScreen.strings = _strings;
@@ -933,7 +933,7 @@ class SessionCoordinator extends ChangeNotifier {
   // --- Internal synchronization ---
   void _syncDisplayTabs() {
     multiScreen.updateDisplays(
-      {for (final d in displays.screens) d.id: displays.label(S.ofSystem, d)},
+      {for (final d in displays.screens) d.id: displays.label(_strings(), d)},
       displays.active?.id,
       busy: displays.busy,
     );

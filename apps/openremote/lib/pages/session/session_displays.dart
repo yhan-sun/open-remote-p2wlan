@@ -140,6 +140,9 @@ class SessionDisplays extends ChangeNotifier {
   });
 
   final SessionPreferences? _preferences;
+  S Function()? strings;
+
+  S get _strings => strings?.call() ?? S.ofSystem;
   final bool _macHost;
   List<SessionDisplay> _screens = const [];
   final _virtualLabels = <String, int>{};
@@ -630,7 +633,7 @@ class SessionDisplays extends ChangeNotifier {
           if (display.scales.contains(scalePercent)) {
             configure(display, scale: scalePercent);
           } else {
-            onNotice?.call(S.ofSystem.virtualScaleUnavailable(scalePercent), null);
+            onNotice?.call(_strings.virtualScaleUnavailable(scalePercent), null);
           }
         }
         return;
@@ -966,7 +969,7 @@ class SessionDisplays extends ChangeNotifier {
             return;
           }
           if ((screen.scale ?? 100) != desiredScale) {
-            onNotice?.call(S.ofSystem.virtualScaleUnavailable(desiredScale), null);
+            onNotice?.call(_strings.virtualScaleUnavailable(desiredScale), null);
           }
         }
         final target = _primaryAfterSelection;

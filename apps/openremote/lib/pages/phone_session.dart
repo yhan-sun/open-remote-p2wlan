@@ -303,7 +303,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
 
   @override
   String? setDisplayTiming(int width, int height, int refreshMilliHz) =>
-      configureSessionDisplayTiming(_displays, width, height, refreshMilliHz);
+      configureSessionDisplayTiming(_displays, width, height, refreshMilliHz, S.of(context));
 
   @override
   void setBitrate(int? bitrate) {

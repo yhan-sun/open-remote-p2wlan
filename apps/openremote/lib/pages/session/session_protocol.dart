@@ -59,12 +59,14 @@ String? configureSessionDisplayTiming(
   SessionDisplays? displays,
   int width,
   int height,
-  int refreshMilliHz,
-) {
+  int refreshMilliHz, [
+  S? strings,
+]) {
+  final s = strings ?? S.ofSystem;
   final display = displays?.active;
-  if (displays == null || display == null) return '没有当前显示器';
-  if (!display.canResize) return '当前显示器不能改分辨率';
-  if (displays.busy) return '上一个显示器设置还在进行';
+  if (displays == null || display == null) return s.noCurrentDisplay;
+  if (!display.canResize) return s.displayNotResizable;
+  if (displays.busy) return s.displayBusy;
   displays.configureMode(
     display,
     VirtualDisplayMode(Size(width.toDouble(), height.toDouble()), refreshMilliHz),

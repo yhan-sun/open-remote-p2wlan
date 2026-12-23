@@ -25,6 +25,13 @@ class S {
     WidgetsBinding.instance.platformDispatcher.locale.languageCode == 'zh',
   );
 
+  /// From a saved language code (`zh`, `en`, or `system`).
+  static S forLanguage(String? language) => switch (language) {
+    'zh' => const S._(true),
+    'en' => const S._(false),
+    _ => ofSystem,
+  };
+
   String _t(String zh, String en) => _zh ? zh : en;
 
   String get appName => _t('开源远控', 'Open Remote');
@@ -1465,6 +1472,9 @@ class S {
   String get currentResolution => _t('当前分辨率', 'Current resolution');
   String get desktopResolution => _t('桌面分辨率', 'Desktop resolution');
   String get displayRefreshRate => _t('刷新率', 'Refresh rate');
+  String get noCurrentDisplay => _t('没有当前显示器', 'No current display');
+  String get displayNotResizable => _t('当前显示器不能改分辨率', 'The current display cannot change resolution');
+  String get displayBusy => _t('上一个显示器设置还在进行', 'A display change is already in progress');
   String get retry => _t('重试', 'Retry');
   String displayRefreshAdjusted(String from, String to) => _t(
     '此分辨率不支持 $from，刷新率已自动调整为 $to',

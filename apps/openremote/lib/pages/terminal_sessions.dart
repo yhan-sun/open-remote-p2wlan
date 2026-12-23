@@ -38,6 +38,7 @@ class TerminalSessions extends ChangeNotifier {
     String? sessionId,
     bool history = false,
     this.waitForScreen = false,
+    this.strings,
   }) : active = sessionId,
        _history = sessionId != null && history;
 
@@ -46,6 +47,7 @@ class TerminalSessions extends ChangeNotifier {
   final Future<bool> Function(String id)? terminateWindow;
   final Future<void> Function()? onSessionsChanged;
   final bool waitForScreen;
+  final S Function()? strings;
   String? _created;
   bool _launching = false;
 
@@ -56,7 +58,7 @@ class TerminalSessions extends ChangeNotifier {
     try {
       await openWindow!(item, history);
     } catch (_) {
-      error = S.ofSystem.termOpenWindowFailed;
+      error = (strings?.call() ?? S.ofSystem).termOpenWindowFailed;
     } finally {
       _launching = false;
       if (hasListeners) notifyListeners();
@@ -328,7 +330,7 @@ class TerminalSessions extends ChangeNotifier {
         final requested = event['pending'] == true;
         render(_history ? {...event, 'writer': false} : event);
         if (event['reset'] == true) {
-          error = S.ofSystem.termHistoryIncomplete;
+          error = (strings?.call() ?? S.ofSystem).termHistoryIncomplete;
         } else if (writer == canWrite &&
             ended == isEnded &&
             pending == requested) {

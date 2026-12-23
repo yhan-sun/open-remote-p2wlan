@@ -653,6 +653,7 @@ class RemoteScreenState extends State<RemoteScreen>
         width,
         height,
         refreshMilliHz,
+        S.of(context),
       );
 
   /// Caps the bitrate. Null restores the default automatic ceiling.
