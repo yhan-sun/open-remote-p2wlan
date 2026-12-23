@@ -16,17 +16,19 @@ import (
 const MaxVDDSettingsEntries = 100
 
 var (
-	vddDesktopRates  = []int{60, 90, 120, 144, 165, 240}
+	// Full cadence coverage for the preferred mode and the flagship 16:9
+	// resolutions, including uncommon panel rates.
+	vddDesktopRates  = []int{60, 30, 75, 90, 120, 144, 165, 188, 200, 240}
 	vddPresetRates   = []int{60, 120}
 	vddSingle60Rates = []int{60}
 
-	// Flagship 16:9 desktop modes that retain full high-refresh coverage (60–240 Hz).
+	// Flagship 16:9 desktop modes that retain full high-refresh coverage (30–240 Hz).
 	vddFlagshipDesktopModes = [][2]int{
 		{1920, 1080}, {2560, 1440}, {3840, 2160},
 	}
 
-	// Preloaded aspect-ratio, portrait, phone, and tablet modes at 60/120 Hz so
-	// common ratios switch via ChangeDisplaySettingsExW without reloading MttVDD.
+	// Preloaded desktop aspect-ratio modes at 60/120 Hz so common ratios switch
+	// via ChangeDisplaySettingsExW without reloading MttVDD.
 	vddDualRatePresetModes = [][2]int{
 		// 16:9 standard tiers
 		{1280, 720}, {1600, 900}, {3200, 1800},
@@ -38,6 +40,12 @@ var (
 		{1280, 960}, {1440, 1080}, {1600, 1200}, {2048, 1536}, {2560, 1920},
 		// 3:2
 		{1440, 960}, {1800, 1200}, {2160, 1440}, {2880, 1920},
+	}
+
+	// Secondary presets at 60 Hz: phone/tablet ratios and remaining sizes. The
+	// MttVDD table is capped at 100 entries, so keep these single-rate now that
+	// the flagship resolutions carry the full refresh-rate set.
+	vddSingleRatePresetModes = [][2]int{
 		// 9:20 phone portrait
 		{720, 1600}, {900, 2000}, {1080, 2400}, {1260, 2800}, {1440, 3200},
 		// 20:9 phone landscape
@@ -46,11 +54,6 @@ var (
 		{1080, 2340}, {1170, 2532}, {1179, 2556}, {1206, 2622}, {1290, 2796}, {1320, 2868},
 		// Mainstream tablets (iPad Air / iPad Pro 11" & 13")
 		{2360, 1640}, {2420, 1668}, {2732, 2048}, {2752, 2064},
-	}
-
-	// Secondary presets at 60 Hz to maximize distinct ratio coverage within the
-	// 100-entry MttVDD limit.
-	vddSingleRatePresetModes = [][2]int{
 		{1440, 900},
 		{2556, 1179}, {2622, 1206}, {2796, 1290},
 	}

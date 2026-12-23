@@ -34,7 +34,7 @@ final class VirtualDisplay {
   // 240/180/144 Hz into a 60 Hz virtual display drops 60 Hz capture to ~46 fps);
   // Raising the compositor ceiling requires a new display. A temporary
   // downshift on an existing headless slot can keep its original identity.
-  private static let candidateRates = [240, 200, 180, 165, 144, 120, 100, 90, 75, 60, 50, 30, 24]
+  private static let candidateRates = [240, 200, 188, 180, 165, 144, 120, 100, 90, 75, 60, 50, 30, 24]
   static let advertisedRatesMilliHz = candidateRates.map { $0 * 1000 }
   private var entries: [CGDirectDisplayID: Entry] = [:]
   // WindowServer refuses a second display with the same vendor, product and

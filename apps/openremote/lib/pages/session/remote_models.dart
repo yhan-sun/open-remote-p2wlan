@@ -8,7 +8,7 @@ import 'package:openremote_client/openremote_client.dart';
 
 import '../../strings.dart';
 
-const sessionFrameRates = [30, 60, 90, 120, 144, 165, 240];
+const sessionFrameRates = [30, 60, 75, 90, 120, 144, 165, 188, 200, 240];
 
 /// Frame rate a phone session starts with: the highest of [sessionFrameRates]
 /// the display can show ([screenRefreshRate], 0 when unknown), at least 60.
@@ -96,7 +96,7 @@ int streamDisplayFrameRate(int localLimit, int? remoteMilliHz) {
   if (remoteMilliHz == null || remoteMilliHz <= 0 || remoteMilliHz >= localLimit * 1000 - 500) {
     return localLimit;
   }
-  return const [240, 165, 144, 120, 90, 60, 45, 30, 15]
+  return const [240, 200, 188, 165, 144, 120, 90, 75, 60, 45, 30, 15]
       .firstWhere((rate) => rate * 1000 <= remoteMilliHz + 500, orElse: () => 15);
 }
 

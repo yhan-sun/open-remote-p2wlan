@@ -15,7 +15,14 @@ void main() {
     expect(defaultSessionFrameRate(120.00001), 120);
     expect(defaultSessionFrameRate(144), 144);
     expect(defaultSessionFrameRate(150), 144);
+    expect(defaultSessionFrameRate(75), 75);
     expect(defaultSessionFrameRate(165), 165);
+    expect(defaultSessionFrameRate(188), 188);
+    expect(defaultSessionFrameRate(200), 200);
+    expect(defaultSessionFrameRate(240), 240);
     expect(defaultSessionFrameRate(48), 60);
+    expect(streamDisplayFrameRate(240, 188000), 188);
+    expect(streamDisplayFrameRate(240, 75000), 75);
+    expect(streamDisplayFrameRate(240, 200000), 200);
   });
 }

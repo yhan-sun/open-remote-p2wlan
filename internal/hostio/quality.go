@@ -103,10 +103,10 @@ type QualityMessage struct {
 	ErrorCode       string `json:"errorCode,omitempty"`
 	// On quality-applied, marks a capture-lifecycle abort (e.g. display swap)
 	// rather than the active encoder rejecting the requested bitrate.
-	Transient       bool   `json:"transient,omitempty"`
-	VideoFormat     bool   `json:"videoFormat,omitempty"`
-	FixedSize       bool   `json:"fixedSize,omitempty"`
-	ExtendedSizes   bool   `json:"extendedSizes,omitempty"`
+	Transient     bool `json:"transient,omitempty"`
+	VideoFormat   bool `json:"videoFormat,omitempty"`
+	FixedSize     bool `json:"fixedSize,omitempty"`
+	ExtendedSizes bool `json:"extendedSizes,omitempty"`
 	// On quality-ready, the worker orders format acknowledgements before new
 	// pictures. On video-format-applied, the reference chain stayed intact.
 	LiveCadence         bool  `json:"liveCadence,omitempty"`
@@ -285,7 +285,7 @@ func ValidVideoFormat(m QualityMessage) bool {
 		return false
 	}
 	switch m.FPS {
-	case 15, 30, 45, 60, 90, 120, 144, 165, 240:
+	case 15, 30, 45, 60, 75, 90, 120, 144, 165, 188, 200, 240:
 	default:
 		return false
 	}
