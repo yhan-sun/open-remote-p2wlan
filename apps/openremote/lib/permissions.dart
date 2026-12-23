@@ -699,6 +699,14 @@ class _HostPermissionRowsState extends State<HostPermissionRows>
     final windowsMic = micIssue == 'windows-virtual-device-missing';
     final micNeedsDriver = _micNeedsDriver(micIssue);
     final system = !widget.guide || !_isWindows;
+    final missing = <String>[
+      if (!granted.screen) s.screenRecording,
+      if (!granted.input) s.accessibility,
+      if (_isMacOS && !granted.fullDisk) s.fullDiskAccess,
+      if (_service != null && !serviceReady) s.secureDesktop,
+      if (_service != null && !_service!.virtualDisplay) s.virtualDisplayDriver,
+      if (micNeedsDriver) s.micVirtualInput,
+    ];
     // Every row uses the same button: the badge, not the color, tells what is
     // left to do.
     Widget button(String label, VoidCallback onPressed) => ORButton(
@@ -711,7 +719,23 @@ class _HostPermissionRowsState extends State<HostPermissionRows>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (!widget.guide) ORSectionHeader(title: s.hostPermissions),
+        if (!widget.guide) ...[
+          ORSectionHeader(title: s.hostPermissions),
+          ORListGroup(
+            children: [
+              ORListRow(
+                icon: missing.isEmpty
+                    ? Icons.verified_outlined
+                    : Icons.warning_amber_rounded,
+                title: missing.isEmpty
+                    ? s.hostReadyTitle
+                    : s.hostNeedsAttention(missing.length),
+                subtitle: missing.isEmpty ? s.hostReadyHint : s.hostNeedsAttentionHint,
+              ),
+            ],
+          ),
+          const SizedBox(height: ORSpace.sm),
+        ],
         ORListGroup(
           children: [
             if (system)

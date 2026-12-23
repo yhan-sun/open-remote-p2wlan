@@ -103,12 +103,19 @@ class _KeyboardSectionState extends State<KeyboardSection> {
         final showMac = widget.mobile || _thisOs != 'macos';
         Widget capsLockMap({required bool toWindows}) => ORListRow(
           title: toWindows ? s.macCapsLock : 'Caps Lock',
-          trailing: SizedBox(
-            width: 166,
-            child: Row(children: [
+          trailing: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 166),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
               Icon(Icons.arrow_forward_rounded, size: 16, color: context.or.colors.textTertiary),
               const SizedBox(width: ORSpace.sm),
-              Flexible(child: Text(toWindows ? 'Caps Lock' : s.macCapsLock, style: t.label)),
+              Flexible(
+                child: Text(
+                  toWindows ? 'Caps Lock' : s.macCapsLock,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: t.label,
+                ),
+              ),
             ]),
           ),
         );

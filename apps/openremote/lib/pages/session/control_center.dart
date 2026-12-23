@@ -69,6 +69,7 @@ List<ORMenuEntry> controlCenterEntries(
   bool sasReady = true,
   VoidCallback? onSendSas,
   List<ORMenuEntry>? displayEntries,
+  String? networkDetail,
   VoidCallback? onOpenSingleWindow,
   String? singleWindowDetail,
   String? singleWindowBadge,
@@ -207,7 +208,7 @@ List<ORMenuEntry> controlCenterEntries(
         ORMenuItem(label: s.enableViewMode, shortcut: viewModeShortcut, checked: viewOnly, onTap: onViewMode),
       ]),
       ORMenuItem(label: s.more, icon: Icons.grid_view_rounded, children: [
-        ORMenuItem(label: s.showNetwork, checked: showNetwork, onTap: onNetwork),
+        ORMenuItem(label: s.showNetwork, detail: networkDetail, checked: showNetwork, onTap: onNetwork),
       ]),
       const ORMenuDivider(),
       ORMenuItem(
@@ -261,7 +262,14 @@ class RemoteQualityMenu {
       checked: bitrate == value,
       onTap: () => onBitrate(value),
     );
+    final targetFps = stats.targetFps;
+    final fpsShortcut = preferredFps != null
+        ? '$preferredFps fps'
+        : targetFps != null
+        ? '${s.auto} · $targetFps fps'
+        : s.auto;
     return [
+      ORMenuHeader(s.videoSection),
       ORMenuItem(
         label: s.streamResolution,
         shortcut: streamResolutionLabel(limit, s, current: stats.size),
@@ -294,12 +302,12 @@ class RemoteQualityMenu {
       if (onFps case final onFps?) ...[
         ORMenuItem(
           label: s.frameRateLimit,
-          detail: s.frameRateCapHint,
-          shortcut: preferredFps == null ? s.auto : '$preferredFps fps',
+          shortcut: fpsShortcut,
           enabled: !busy,
           children: [
             ORMenuItem(
               label: s.automaticFrameRate,
+              detail: s.frameRateCapHint,
               checked: preferredFps == null,
               onTap: () => onFps(null),
             ),
@@ -313,6 +321,7 @@ class RemoteQualityMenu {
         ),
       ],
       const ORMenuDivider(),
+      ORMenuHeader(s.advancedQuality),
       ORMenuItem(
         label: s.videoCodec,
         shortcut: stats.codec == null ? null : videoCodecLabel(stats.codec, s),

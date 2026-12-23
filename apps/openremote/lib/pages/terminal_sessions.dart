@@ -7,6 +7,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../strings.dart';
+
 typedef TerminalMessage = Map<String, dynamic>;
 
 class TerminalSession {
@@ -54,7 +56,7 @@ class TerminalSessions extends ChangeNotifier {
     try {
       await openWindow!(item, history);
     } catch (_) {
-      error = '无法打开终端窗口，请重试';
+      error = S.ofSystem.termOpenWindowFailed;
     } finally {
       _launching = false;
       if (hasListeners) notifyListeners();
@@ -326,7 +328,7 @@ class TerminalSessions extends ChangeNotifier {
         final requested = event['pending'] == true;
         render(_history ? {...event, 'writer': false} : event);
         if (event['reset'] == true) {
-          error = '已保留的历史记录不完整';
+          error = S.ofSystem.termHistoryIncomplete;
         } else if (writer == canWrite &&
             ended == isEnded &&
             pending == requested) {

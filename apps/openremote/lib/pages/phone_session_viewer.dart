@@ -114,7 +114,7 @@ extension _SessionViewer on _PhoneSessionPageState {
       _launcher.handle(const {'kind': 'error'}, null);
       _setState(() {
         _phase = RemotePhase.failed;
-        _error = e.message ?? '无法启动远控组件 (${e.code})';
+        _error = e.message ?? S.of(context).remoteComponentStartFailedCode(e.code);
       });
     } on MissingPluginException {
       if (!mounted) return;
@@ -125,7 +125,7 @@ extension _SessionViewer on _PhoneSessionPageState {
       _launcher.handle(const {'kind': 'error'}, null);
       _setState(() {
         _phase = RemotePhase.failed;
-        _error = '当前平台暂不支持原生串流';
+        _error = S.of(context).streamPlatformUnsupported;
       });
     }
   }

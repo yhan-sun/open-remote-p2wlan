@@ -22,6 +22,7 @@ import 'package:openremote_native/openremote_native.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../file_transfer/files_process.dart';
+import '../strings.dart';
 import 'session/remote_models.dart';
 import 'terminal_sessions.dart';
 import 'terminal_workspace.dart';
@@ -572,7 +573,7 @@ class _TerminalPageState extends State<TerminalPage>
         'relayOnly': target.relayOnly,
       });
     } catch (_) {
-      _sessions.receive({'kind': 'error', 'error': '无法启动终端组件'});
+      _sessions.receive({'kind': 'error', 'error': S.ofSystem.termTerminalComponentFailed});
       offline();
     } finally {
       _connecting = false;
@@ -586,6 +587,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (!mounted || args.length != 2 || args[1] is! Map) return;
     final data = Map<String, dynamic>.from(args[1] as Map);
     final action = args[0];
+    final st = S.of(context);
     if (action == 'screenReady') {
       final id = data['id'];
       if (id is String) _sessions.markScreenReady(id);
@@ -634,7 +636,7 @@ class _TerminalPageState extends State<TerminalPage>
           await Clipboard.setData(ClipboardData(text: data['text'] as String));
         case 'clipboard':
           final value = utf8.decode(base64Decode(data['data'] as String));
-          if (await _confirm('允许远端写入剪贴板？', value) && epoch == _epoch) {
+          if (await _confirm(st.termAllowRemoteClipboard, value) && epoch == _epoch) {
             await Clipboard.setData(ClipboardData(text: value));
           }
         case 'paste':
@@ -642,7 +644,7 @@ class _TerminalPageState extends State<TerminalPage>
           final value = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
           if (value == null || value.isEmpty || value.length > 65536) return;
           if (value.contains(RegExp(r'[\r\n\x1b]')) &&
-              !await _confirm('粘贴可能执行多条命令', value)) {
+              !await _confirm(st.termPasteMayRunCommands, value)) {
             return;
           }
           if (epoch == _epoch &&
@@ -654,12 +656,12 @@ class _TerminalPageState extends State<TerminalPage>
           final url = Uri.tryParse(data['url'] as String);
           if (url != null &&
               {'http', 'https'}.contains(url.scheme) &&
-              await _confirm('打开外部链接？', url.toString())) {
+              await _confirm(st.termOpenExternalLink, url.toString())) {
             await launchUrl(url, mode: LaunchMode.externalApplication);
           }
       }
     } on FormatException {
-      _sessions.receive({'kind': 'error', 'error': '终端数据无效'});
+      _sessions.receive({'kind': 'error', 'error': st.termInvalidData});
     } finally {
       _dialog = false;
     }
@@ -670,13 +672,14 @@ class _TerminalPageState extends State<TerminalPage>
     future: _loaded,
     builder: (context, snapshot) {
       if (snapshot.hasError) {
+        final st = S.of(context);
         final errorView = OREmptyState(
           icon: AppIcons.error,
           title: Platform.isWindows
-              ? '终端加载失败，请检查 Microsoft Edge WebView2 运行时'
-              : '无法加载终端资源',
+              ? st.termLoadFailedWindows
+              : st.termLoadFailedResources,
           action: ORButton(
-            label: '重试',
+            label: st.retry,
             onPressed: () => setState(_loadResources),
           ),
         );
@@ -689,7 +692,7 @@ class _TerminalPageState extends State<TerminalPage>
                   onBack: widget.desktop
                       ? null
                       : () => Navigator.maybePop(context),
-                  backTooltip: '返回设备',
+                  backTooltip: S.of(context).termBackToDevice,
                   actions: [
                     if (widget.desktop && ORWindowChrome.captionButtons)
                       const ORWindowCaptionButtons(),

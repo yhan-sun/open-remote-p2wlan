@@ -569,14 +569,15 @@ class RemoteScreenState extends State<RemoteScreen>
         return;
       }
       widget.launcher?.handle(const {'kind': 'error'}, null);
+      final st = S.of(context);
       _set(
         RemotePhase.failed,
-        e.code == 'helper_missing' ? '缺少远控组件 open-remote，请重新安装' : '无法启动远控组件',
+        e.code == 'helper_missing' ? st.remoteComponentMissing : st.remoteComponentStartFailed,
       );
     } on MissingPluginException {
       if (!mounted) return;
       widget.launcher?.handle(const {'kind': 'error'}, null);
-      _set(RemotePhase.failed, '此平台暂不支持远程控制');
+      _set(RemotePhase.failed, S.of(context).remotePlatformUnsupported);
     }
   }
 
@@ -958,7 +959,7 @@ class RemoteScreenState extends State<RemoteScreen>
         final codeError = widget.target.isAssist
             ? assistCodeError(context, e)
             : null;
-        final message = codeError ?? e['error'] as String? ?? '连接失败';
+        final message = codeError ?? e['error'] as String? ?? S.of(context).remoteFailed;
         if (!widget.target.isAssist && _recovery.retry(e)) {
           _recovery.begin(_expireRecovery);
           _recovery.detail = e['error'] as String?;

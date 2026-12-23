@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 
+import '../strings.dart';
 import 'terminal_sessions.dart';
 import 'terminal_toolbar.dart';
 
@@ -39,7 +40,7 @@ Future<bool> terminalConfirm(
                   ),
                   const SizedBox(height: ORSpace.sm),
                   ORButton(
-                    label: '取消',
+                    label: S.of(c).cancel,
                     variant: ORButtonVariant.secondary,
                     expand: true,
                     size: ORButtonSize.large,
@@ -50,15 +51,15 @@ Future<bool> terminalConfirm(
             )
           : ORDialog(
               title: title,
-              closeTooltip: '取消',
+              closeTooltip: S.of(c).cancel,
               actions: [
                 ORButton(
-                  label: '取消',
+                  label: S.of(c).cancel,
                   variant: ORButtonVariant.secondary,
                   onPressed: () => Navigator.pop(c, false),
                 ),
                 ORButton(
-                  label: destructiveLabel ?? '确认',
+                  label: destructiveLabel ?? S.of(c).termConfirm,
                   variant: destructiveLabel == null
                       ? ORButtonVariant.primary
                       : ORButtonVariant.dangerPrimary,
@@ -184,14 +185,15 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
   }
 
   Future<void> _close(TerminalSession item) async {
+    final st = S.of(context);
     if (await terminalConfirm(
           context,
-          item.ended ? '删除历史记录？' : '关闭会话？',
+          item.ended ? st.termDeleteHistoryConfirm : st.termCloseSessionConfirm,
           item.ended
-              ? '“${item.name}”的记录将永久删除。'
-              : '“${item.name}”中运行的命令将停止，历史记录保留 7 天。',
+              ? st.termDeleteHistoryBody(item.name)
+              : st.termCloseSessionBody(item.name),
           desktop: widget.desktop,
-          destructiveLabel: item.ended ? '删除历史' : '关闭会话',
+          destructiveLabel: item.ended ? st.termDeleteHistory : st.termCloseSession,
         ) &&
         mounted &&
         s.online) {
@@ -201,12 +203,15 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
 
   Widget _more(TerminalSession? item, {bool console = false}) => Builder(
     builder: (anchor) => ORIconButton(
-      tooltip: console ? '终端操作' : '${item!.name}的更多操作',
+      tooltip: console
+          ? S.of(anchor).termTerminalActions
+          : S.of(anchor).termMoreActions(item!.name),
       icon: AppIcons.moreHoriz,
       size: 42,
       onPressed: () => showOUPopover<void>(
         anchor,
         builder: (menu) {
+          final sm = S.of(menu);
           ORMenuItem action(
             String label,
             IconData icon,
@@ -227,31 +232,31 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             entries: [
               if (console) ...[
                 action(
-                  '复制选区',
+                  sm.termCopySelection,
                   AppIcons.copy,
                   () => s.render({'kind': 'copy'}),
                 ),
                 if (s.writable)
-                  action('粘贴', AppIcons.paste, widget.paste),
-                action('查找', AppIcons.search, s.find),
+                  action(sm.termPaste, AppIcons.paste, widget.paste),
+                action(sm.termFind, AppIcons.search, s.find),
                 action(
-                  '终端外观',
+                  sm.termAppearance,
                   AppIcons.textFields,
                   () => _appearance(anchor),
                 ),
                 const ORMenuDivider(),
               ],
               if (item != null && s.online) ...[
-                action('重命名', AppIcons.edit, () => _rename(item)),
+                action(sm.rename, AppIcons.edit, () => _rename(item)),
                 if (!console && !item.ended)
                   action(
-                    '只读查看历史',
+                    sm.termHistoryReadOnly,
                     AppIcons.history,
                     () => s.open(item, true),
                   ),
                 if (!console || !s.history)
                   action(
-                    item.ended ? '删除历史' : '关闭会话',
+                    item.ended ? sm.termDeleteHistory : sm.termCloseSession,
                     item.ended
                         ? AppIcons.delete
                         : AppIcons.stop,
@@ -269,6 +274,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
   Future<void> _appearance(BuildContext context) async {
     Widget content(BuildContext context) => StatefulBuilder(
       builder: (context, update) {
+        final st = S.of(context);
         void change(String key, dynamic value) {
           update(() => s.changeAppearance(key, value));
         }
@@ -302,20 +308,20 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (!widget.desktop) ...[
-                Text('终端外观', style: context.or.text.title),
+                Text(st.termAppearance, style: context.or.text.title),
                 const SizedBox(height: ORSpace.md),
               ],
-              choices('配色', 'theme', {
-                'night': '深色',
-                'light': '浅色',
-                'black': '纯黑',
+              choices(st.termTheme, 'theme', {
+                'night': st.termThemeNight,
+                'light': st.termThemeLight,
+                'black': st.termThemeBlack,
               }),
-              choices('光标', 'cursor', {
-                'block': '方块',
-                'bar': '竖线',
-                'underline': '底线',
+              choices(st.termCursor, 'cursor', {
+                'block': st.termCursorBlock,
+                'bar': st.termCursorBar,
+                'underline': st.termCursorUnderline,
               }),
-              choices('字号', 'size', {
+              choices(st.termFontSize, 'size', {
                 for (final n in {
                   10,
                   11,
@@ -329,13 +335,13 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                 }.toList()..sort())
                   n: '$n',
               }),
-              choices('字体', 'font', {
+              choices(st.termFont, 'font', {
                 'JetBrains': 'JetBrains Mono',
-                'monospace': '系统等宽',
+                'monospace': st.termSystemMonospace,
                 for (final f in s.fonts) f: f,
               }),
               ORListRow(
-                title: '连字',
+                title: st.termLigatures,
                 trailing: ORSwitch(
                   value: s.appearance['liga'] as bool,
                   onChanged: (v) => change('liga', v),
@@ -350,8 +356,8 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
       await showOUDialog<void>(
         context,
         builder: (context) => ORDialog(
-          title: '终端外观',
-          closeTooltip: '关闭',
+          title: S.of(context).termAppearance,
+          closeTooltip: S.of(context).close,
           width: 500,
           scrollBody: false,
           child: content(context),
@@ -381,14 +387,17 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
         ),
       );
 
-  Widget _connection(BuildContext context) => ORInfoBanner(
-    title: s.disconnected ? '连接已断开' : s.error!,
+  Widget _connection(BuildContext context) {
+    final st = S.of(context);
+    return ORInfoBanner(
+    title: s.disconnected ? st.termDisconnectedTitle : s.error!,
     message: s.disconnected ? s.error : null,
     action: s.disconnected
-        ? ORButton(label: '重新连接', size: ORButtonSize.small, onPressed: s.retry)
+        ? ORButton(label: st.termReconnect, size: ORButtonSize.small, onPressed: s.retry)
         : null,
     onClose: s.disconnected ? null : s.dismissError,
   );
+  }
 
   Widget _desktopBar(
     BuildContext context,
@@ -426,14 +435,14 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
     );
   }
 
-  Widget _desktopSessionRow(TerminalSession item) {
+  Widget _desktopSessionRow(BuildContext context, TerminalSession item) {
     final open = s.ready ? () => s.open(item) : null;
     return ORCard(
       padding: EdgeInsets.zero,
       clip: true,
       child: ORListRow(
         title: item.name,
-        subtitle: _timestamp(item),
+        subtitle: _timestamp(context, item),
         onTap: open,
         trailing: _more(item),
       ),
@@ -444,6 +453,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
     final create = s.ready ? () => s.open() : null;
     final c = context.or.colors;
     final t = context.or.text;
+    final st = S.of(context);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -467,13 +477,13 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             if (s.online && s.listReady) ...[
               const ORPresenceDot(presence: ORPresence.online),
               const SizedBox(width: ORSpace.xs),
-              Text('已连接', style: t.caption),
+              Text(st.termConnected, style: t.caption),
             ] else if (s.disconnected) ...[
               const ORPresenceDot(presence: ORPresence.offline),
               const SizedBox(width: ORSpace.xs),
-              Text('已断开', style: t.caption),
+              Text(st.termDisconnected, style: t.caption),
             ] else ...[
-              Text('连接中…', style: t.caption),
+              Text(st.termConnecting, style: t.caption),
             ],
           ],
         ),
@@ -482,9 +492,9 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
         const SizedBox(height: ORSpace.sm),
         Row(
           children: [
-            Expanded(child: Text('会话列表', style: t.label)),
+            Expanded(child: Text(st.termSessionList, style: t.label)),
             ORButton(
-              label: '创建会话',
+              label: st.termCreateSession,
               icon: AppIcons.add,
               size: ORButtonSize.small,
               onPressed: create,
@@ -500,21 +510,21 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
           child: s.disconnected
               ? SingleChildScrollView(
                   child: OREmptyState(
-                    title: '连接已断开',
+                    title: st.termDisconnectedTitle,
                     message: s.error,
                     icon: AppIcons.linkOff,
-                    action: ORButton(label: '重新连接', onPressed: s.retry),
+                    action: ORButton(label: st.termReconnect, onPressed: s.retry),
                   ),
                 )
               : !s.listReady
               ? ORLoadingState(
                   padding: const EdgeInsets.symmetric(vertical: ORSpace.xl),
-                  message: s.reconnecting ? '正在重新连接终端…' : '正在连接终端…',
+                  message: s.reconnecting ? st.termReconnecting : st.termConnectingTerminal,
                 )
               : s.items.isEmpty
-              ? const SingleChildScrollView(
+              ? SingleChildScrollView(
                   child: OREmptyState(
-                    title: '暂无终端会话',
+                    title: st.termNoTerminalSessions,
                     icon: AppIcons.terminal,
                   ),
                 )
@@ -523,7 +533,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                   shrinkWrap: true,
                   itemCount: s.items.length,
                   separatorBuilder: (_, _) => const SizedBox(height: ORSpace.sm),
-                  itemBuilder: (_, i) => _desktopSessionRow(s.items[i]),
+                  itemBuilder: (_, i) => _desktopSessionRow(context, s.items[i]),
                 ),
         ),
       ],
@@ -533,9 +543,10 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
   Widget _desktopList(BuildContext context) {
     final create = s.ready ? () => s.open() : null;
     final t = context.or.text;
+    final st = S.of(context);
     return Column(
       children: [
-        _desktopBar(context, '远程终端'),
+        _desktopBar(context, st.termRemoteTerminal),
         Padding(
           padding: const EdgeInsets.fromLTRB(
             ORSpace.xl,
@@ -563,17 +574,17 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                       const SizedBox(width: ORSpace.md),
                       const ORPresenceDot(presence: ORPresence.online),
                       const SizedBox(width: ORSpace.xs),
-                      Text('已连接', style: t.caption),
+                      Text(st.termConnected, style: t.caption),
                     ] else if (!s.disconnected) ...[
                       const SizedBox(width: ORSpace.md),
-                      Text('连接中…', style: t.caption),
+                      Text(st.termConnecting, style: t.caption),
                     ],
                   ],
                 ),
               ),
               const SizedBox(width: ORSpace.md),
               ORButton(
-                label: '创建会话',
+                label: st.termCreateSession,
                 size: ORButtonSize.small,
                 variant: ORButtonVariant.secondary,
                 onPressed: create,
@@ -595,19 +606,19 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
           child: s.disconnected
               ? SingleChildScrollView(
                   child: OREmptyState(
-                    title: '连接已断开',
+                    title: st.termDisconnectedTitle,
                     message: s.error,
                     icon: AppIcons.linkOff,
-                    action: ORButton(label: '重新连接', onPressed: s.retry),
+                    action: ORButton(label: st.termReconnect, onPressed: s.retry),
                   ),
                 )
               : !s.listReady
               ? ORLoadingState(
-                  message: s.reconnecting ? '正在重新连接终端…' : '正在连接终端…',
+                  message: s.reconnecting ? st.termReconnecting : st.termConnectingTerminal,
                 )
               : s.items.isEmpty
-              ? const OREmptyState(
-                  title: '暂无终端会话',
+              ? OREmptyState(
+                  title: st.termNoTerminalSessions,
                   icon: AppIcons.terminal,
                 )
               : ListView.separated(
@@ -620,25 +631,26 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                   itemCount: s.items.length,
                   separatorBuilder: (_, _) =>
                       const SizedBox(height: ORSpace.sm),
-                  itemBuilder: (context, i) => _desktopSessionRow(s.items[i]),
+                  itemBuilder: (context, i) => _desktopSessionRow(context, s.items[i]),
                 ),
         ),
       ],
     );
   }
 
-  String _timestamp(TerminalSession item) {
+  String _timestamp(BuildContext context, TerminalSession item) {
     final d = item.created;
     String two(int v) => v.toString().padLeft(2, '0');
-    return '${item.ended ? "已结束 · 只读 · " : ""}${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
+    return '${item.ended ? S.of(context).termEndedReadOnlyPrefix : ""}${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
   }
 
   Widget _list(BuildContext context) {
     final create = s.ready ? () => s.open() : null;
     final compact = MediaQuery.textScalerOf(context).scale(14) > 20;
+    final st = S.of(context);
     final header = ORTopBar(
       centerTitle: true,
-      backTooltip: '返回设备',
+      backTooltip: st.termBackToDevice,
       onBack: () => Navigator.maybePop(context),
       title: Text(
         widget.deviceName,
@@ -649,14 +661,14 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
       actions: [
         if (compact)
           ORIconButton(
-            tooltip: '创建会话',
+            tooltip: st.termCreateSession,
             icon: AppIcons.add,
             onPressed: create,
             size: 42,
           )
         else
           ORButton(
-            label: '创建会话',
+            label: st.termCreateSession,
             variant: create == null
                 ? ORButtonVariant.secondary
                 : ORButtonVariant.ghost,
@@ -671,11 +683,11 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
           child: header,
         ),
         if (s.showProgress && s.listReady && s.busy)
-          const ORLoadingState(
-            padding: EdgeInsets.symmetric(vertical: ORSpace.md),
+          ORLoadingState(
+            padding: const EdgeInsets.symmetric(vertical: ORSpace.md),
             size: 22,
             strokeWidth: 2,
-            message: '正在打开终端…',
+            message: st.termOpeningTerminal,
           ),
         Expanded(
           child: ORPullToRefresh(
@@ -688,16 +700,16 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                     hasScrollBody: false,
                     child: OREmptyState(
                       icon: AppIcons.error,
-                      title: '终端连接失败',
+                      title: st.termTerminalConnectionFailed,
                       message: s.error,
-                      action: ORButton(label: '重试', onPressed: s.retry),
+                      action: ORButton(label: st.retry, onPressed: s.retry),
                     ),
                   )
                 else if (!s.listReady && s.showProgress)
                   SliverFillRemaining(
                     hasScrollBody: false,
                     child: ORLoadingState(
-                      message: s.reconnecting ? '正在重新连接终端…' : '正在连接终端…',
+                      message: s.reconnecting ? st.termReconnecting : st.termConnectingTerminal,
                     ),
                   )
                 else if (s.error != null)
@@ -710,8 +722,8 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                     hasScrollBody: false,
                     child: OREmptyState(
                       icon: AppIcons.terminal,
-                      title: '暂无终端会话',
-                      action: ORButton(label: '新建终端', onPressed: create),
+                      title: st.termNoTerminalSessions,
+                      action: ORButton(label: st.termNewTerminal, onPressed: create),
                     ),
                   ),
                 SliverPadding(
@@ -731,7 +743,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                             child: ORListRow(
                               title: item.name,
                               prominent: true,
-                              subtitle: _timestamp(item),
+                              subtitle: _timestamp(context, item),
                               onTap: create == null ? null : () => s.open(item),
                               trailing: create == null ? null : _more(item),
                             ),
@@ -758,13 +770,14 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
     child: Builder(
       builder: (context) {
         final c = context.or.colors;
+        final st = S.of(context);
         final item = s.current;
         final mobile = !widget.desktop;
         // Scaffold removes the inset from its resized body.
         final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
         final title = s.showProgress && s.reconnecting
-            ? '重新连接中…'
-            : item?.name ?? widget.sessionName ?? '终端';
+            ? st.reconnectingSession
+            : item?.name ?? widget.sessionName ?? st.termTerminal;
         final screenBg = s.appearance['theme'] == 'black'
             ? Colors.black
             : c.background;
@@ -776,7 +789,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             ? ORTopBar(
                 useGlass: false,
                 onBack: () => Navigator.maybePop(context),
-                backTooltip: '返回会话列表',
+                backTooltip: st.termBackToSessions,
                 centerTitle: true,
                 title: Text(
                   title,
@@ -785,13 +798,13 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                 ),
                 actions: [
                   if (canCollapse) ORIconButton(
-                    tooltip: _collapsed.value ? '展开快捷栏' : '收起快捷栏',
+                    tooltip: _collapsed.value ? st.termExpandShortcuts : st.termCollapseShortcuts,
                     icon: Icons.keyboard_alt_outlined,
                     size: 44,
                     onPressed: () => _collapsed.value = !_collapsed.value,
                   ),
                   ORIconButton(
-                    tooltip: '切换到远程桌面',
+                    tooltip: st.termSwitchDesktop,
                     icon: AppIcons.cast,
                     size: 44,
                     onPressed: widget.onDesktop,
@@ -842,9 +855,9 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                           horizontal: ORSpace.md,
                           vertical: ORSpace.xs,
                         ),
-                        child: _notice(context, '其他设备请求接管输入', [
-                          command('拒绝', 'deny'),
-                          command('同意', 'allow'),
+                        child: _notice(context, st.termInputRequest, [
+                          command(st.termDeny, 'deny'),
+                          command(st.termAllow, 'allow'),
                         ]),
                       ),
                     if (s.searching) _SearchBar(sessions: s),
@@ -873,11 +886,11 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                           child: _notice(
                             context,
                             s.ended
-                                ? '会话已结束 · 只读历史'
+                                ? st.termSessionEndedReadOnly
                                 : s.history
-                                ? '只读查看历史'
-                                : '当前只读，其他设备正在输入',
-                            [if (!s.ended && !s.history) command('申请接管', 'take')],
+                                ? st.termReadOnlyHistory
+                                : st.termReadOnlyOtherInput,
+                            [if (!s.ended && !s.history) command(st.termRequestControl, 'take')],
                           ),
                         ),
                       if (controls.isNotEmpty)
@@ -900,7 +913,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                                     child: Opacity(
                                       opacity: showOverlay ? 0 : 1,
                                       child: Semantics(
-                                        label: '终端输出',
+                                        label: st.termTerminalOutput,
                                         child: SizedBox.expand(
                                           child: mobile
                                               ? _PinchFontSize(
@@ -924,10 +937,10 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                                         child: SingleChildScrollView(
                                           child: OREmptyState(
                                             icon: AppIcons.error,
-                                            title: '终端连接失败',
+                                            title: st.termTerminalConnectionFailed,
                                             message: s.error,
                                             action: ORButton(
-                                              label: '重试',
+                                              label: st.retry,
                                               onPressed: s.retry,
                                             ),
                                           ),
@@ -939,8 +952,8 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                                       color: screenBg,
                                       child: ORLoadingState(
                                         message: s.history || s.ended
-                                            ? '正在加载终端历史…'
-                                            : '正在连接终端…',
+                                            ? st.termLoadingHistory
+                                            : st.termConnectingTerminal,
                                       ),
                                     ),
                                 ],
@@ -969,7 +982,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                               keyboardVisible: keyboardVisible,
                               confirmMultiline: (text) => terminalConfirm(
                                 context,
-                                '发送多行文字可能执行多条命令',
+                                st.termMultilineWarning,
                                 text,
                               ),
                             ),
@@ -1126,24 +1139,25 @@ class _RenameSheetState extends State<_RenameSheet> {
   @override
   Widget build(BuildContext context) {
     final t = context.or.text;
+    final st = S.of(context);
     final count = '${_name.text.characters.length}/40';
     final counterStyle = t.caption.copyWith(
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     if (widget.desktop) {
       return ORDialog(
-        title: '重命名会话',
+        title: st.termRenameSession,
         width: 400,
         scrollBody: false,
-        closeTooltip: '取消',
+        closeTooltip: st.cancel,
         actions: [
           ORButton(
-            label: '取消',
+            label: st.cancel,
             variant: ORButtonVariant.secondary,
             onPressed: () => Navigator.pop(context),
           ),
           ORButton(
-            label: '保存',
+            label: st.save,
             onPressed: _name.text.trim().isEmpty ? null : _save,
           ),
         ],
@@ -1151,11 +1165,11 @@ class _RenameSheetState extends State<_RenameSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text('输入新的会话名称', style: t.label),
+            Text(st.termEnterNewSessionName, style: t.label),
             const SizedBox(height: ORSpace.md),
             ORTextField(
               controller: _name,
-              placeholder: '会话名称',
+              placeholder: st.termSessionName,
               prefixIcon: AppIcons.edit,
               autofocus: true,
               inputFormatters: [LengthLimitingTextInputFormatter(40)],
@@ -1165,7 +1179,7 @@ class _RenameSheetState extends State<_RenameSheet> {
             const SizedBox(height: ORSpace.sm),
             Row(
               children: [
-                Expanded(child: Text('最多 40 个字符', style: t.caption)),
+                Expanded(child: Text(st.termMaxChars40, style: t.caption)),
                 Text(count, style: counterStyle),
               ],
             ),
@@ -1180,9 +1194,9 @@ class _RenameSheetState extends State<_RenameSheet> {
         children: [
           Row(
             children: [
-              Expanded(child: Text('重命名会话', style: t.title)),
+              Expanded(child: Text(st.termRenameSession, style: t.title)),
               ORButton(
-                label: '取消',
+                label: st.cancel,
                 variant: ORButtonVariant.ghost,
                 onPressed: () => Navigator.pop(context),
               ),
@@ -1191,7 +1205,7 @@ class _RenameSheetState extends State<_RenameSheet> {
           const SizedBox(height: ORSpace.sm),
           ORTextField(
             controller: _name,
-            placeholder: '会话名称',
+            placeholder: st.termSessionName,
             prefixIcon: AppIcons.edit,
             autofocus: true,
             inputFormatters: [LengthLimitingTextInputFormatter(40)],
@@ -1201,13 +1215,13 @@ class _RenameSheetState extends State<_RenameSheet> {
           const SizedBox(height: ORSpace.sm),
           Row(
             children: [
-              Expanded(child: Text('最多 40 个字符', style: t.caption)),
+              Expanded(child: Text(st.termMaxChars40, style: t.caption)),
               Text(count, style: counterStyle),
             ],
           ),
           const SizedBox(height: ORSpace.md),
           ORButton(
-            label: '保存',
+            label: st.save,
             expand: true,
             onPressed: _name.text.trim().isEmpty ? null : _save,
           ),
@@ -1232,31 +1246,34 @@ class _SearchBarState extends State<_SearchBar> {
     'previous': previous,
   });
   @override
-  Widget build(BuildContext context) => Row(
+  Widget build(BuildContext context) {
+    final st = S.of(context);
+    return Row(
     children: [
       Expanded(
         child: ORTextField(
           autofocus: true,
-          placeholder: '查找输出',
+          placeholder: st.termSearchOutput,
           onChanged: (v) => query = v,
           onSubmitted: (_) => _search(false),
         ),
       ),
       ORIconButton(
-        tooltip: '上一个',
+        tooltip: st.termPrevious,
         icon: AppIcons.chevronUp,
         onPressed: () => _search(true),
       ),
       ORIconButton(
-        tooltip: '下一个',
+        tooltip: st.termNext,
         icon: AppIcons.chevronDown,
         onPressed: () => _search(false),
       ),
       ORIconButton(
-        tooltip: '关闭查找',
+        tooltip: st.termCloseSearch,
         icon: AppIcons.close,
         onPressed: widget.sessions.find,
       ),
     ],
   );
+  }
 }

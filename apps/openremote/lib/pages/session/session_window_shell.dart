@@ -700,7 +700,7 @@ class SessionWindowShellState extends State<SessionWindowShell> {
           .where((d) => d.id == viewport.displayId)
           .firstOrNull;
       final label = disp?.label ??
-          (viewport.title.isNotEmpty ? viewport.title : '屏幕 ${viewport.slot + 1}');
+          (viewport.title.isNotEmpty ? viewport.title : s.physicalDisplayNumber(viewport.slot + 1));
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1026,6 +1026,12 @@ class SessionWindowShellState extends State<SessionWindowShell> {
       fullScreen: full,
       onFullScreen: viewport.canFullScreen ? _toggleFullScreen : null,
       showNetwork: shared.showNetworkOverlay,
+      networkDetail: () {
+        final channel = sessionChannelLabel(s, shared.sharedStats, compact: true);
+        final rtt = shared.sharedStats.rtt;
+        if (channel == null) return null;
+        return rtt != null && rtt >= 0 ? '$channel · $rtt ms' : channel;
+      }(),
       onNetwork: () {
         closeMenu();
         unawaited(
