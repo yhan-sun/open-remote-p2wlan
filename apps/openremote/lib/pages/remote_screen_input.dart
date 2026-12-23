@@ -10,6 +10,9 @@ part of 'remote_screen.dart';
 extension _RemoteScreenInput on RemoteScreenState {
   void _releaseKeys() {
     _keys.reset();
+    _appSwitchSource = null;
+    _appSwitchTarget = null;
+    _appSwitchTabDown = false;
     _buttons = 0;
     _clipboardKeys.clear();
     _viewer?.releaseAll();
@@ -66,6 +69,10 @@ extension _RemoteScreenInput on RemoteScreenState {
       return;
     }
     if (_hooked || _hookStart != null) return;
+    if (!_focus.hasFocus) {
+      _initialFocusDone = true;
+      _focus.requestFocus();
+    }
     _hookEvents ??= ORKeyboardHook.events.listen(_onHookEvent);
     final start = _hookStart = ORKeyboardHook.start(
       exceptions: [for (final e in _keyboard.exceptions) e.toNative()],
@@ -250,6 +257,55 @@ extension _RemoteScreenInput on RemoteScreenState {
   bool _onKey(String code, {required bool down, bool repeat = false}) {
     final viewer = _viewer;
     _keys.hostOs = widget.target.platform;
+    if (_appSwitchSource != null) {
+      if (code == 'Tab') {
+        _appSwitchTabDown = down;
+        if (viewer != null && _control && widget.displays?.busy != true) {
+          viewer.key('Tab', down);
+        }
+        return true;
+      }
+      if (code == _appSwitchSource && !down) {
+        if (_appSwitchTabDown && viewer != null) {
+          viewer.key('Tab', false);
+          _appSwitchTabDown = false;
+        }
+        if (viewer != null) viewer.key(_appSwitchTarget!, false);
+        final source = _appSwitchSource!;
+        _appSwitchSource = null;
+        _appSwitchTarget = null;
+        // Clean up the physical modifier in the pipeline without resending
+        // its mapped release: the remote got that release when Tab went down.
+        _keys.handle(source, down: false, passthrough: _hooked);
+        return true;
+      }
+    }
+    if (code == 'Tab' &&
+        down &&
+        !repeat &&
+        viewer != null &&
+        _control &&
+        widget.displays?.busy != true) {
+      final target = appSwitchTargetModifier(
+        _keys.mods,
+        widget.target.platform,
+      );
+      if (target != null) {
+        final opposite = target == KeyMods.meta ? KeyMods.alt : KeyMods.meta;
+        final source = _keys.heldKey(opposite);
+        final mappedSource = source == null ? null : _keys.mapCode(source);
+        final targetCode = target == KeyMods.meta ? 'MetaLeft' : 'AltLeft';
+        if (source != null && mappedSource != targetCode) {
+          viewer.key(mappedSource!, false);
+          viewer.key(targetCode, true);
+          viewer.key('Tab', true);
+          _appSwitchSource = source;
+          _appSwitchTarget = targetCode;
+          _appSwitchTabDown = true;
+          return true;
+        }
+      }
+    }
     final action = _keys.handle(
       code,
       down: down,

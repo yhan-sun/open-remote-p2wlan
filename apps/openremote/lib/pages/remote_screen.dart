@@ -257,6 +257,11 @@ class RemoteScreenState extends State<RemoteScreen>
 
   /// The native hook is taking keys (see [RemoteScreen.sendShortcuts]).
   bool _hooked = false;
+
+  /// Host-specific app-switch chord (Alt+Tab ↔ Command+Tab) in progress.
+  String? _appSwitchSource;
+  String? _appSwitchTarget;
+  bool _appSwitchTabDown = false;
   bool _initialFocusDone = false;
   ORNativeBlurController? _nativeBlur;
   bool _nativeBlurActive = false;

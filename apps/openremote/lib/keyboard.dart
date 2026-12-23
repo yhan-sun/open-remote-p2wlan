@@ -256,6 +256,22 @@ Map<String, String> keyMapFor(
   return const {};
 }
 
+/// The modifier role that switches apps on [hostOs] for a Tab chord.
+///
+/// Returns [KeyMods.meta] when Option/Alt+Tab must become Command+Tab on a
+/// macOS host, [KeyMods.alt] when Command+Tab must become Alt+Tab on a
+/// Windows/Linux host, and null when the chord can be sent as-is.
+int? appSwitchTargetModifier(int heldMods, String? hostOs) {
+  final alt = heldMods & KeyMods.alt != 0;
+  final meta = heldMods & KeyMods.meta != 0;
+  if (alt == meta) return null;
+  return switch (hostOs) {
+    'macos' => alt ? KeyMods.meta : null,
+    'windows' || 'linux' => meta ? KeyMods.alt : null,
+    _ => null,
+  };
+}
+
 /// The key sent for [code] under [map].
 String mapKey(String code, Map<String, String> map) {
   final role = KeyRole.of(code);
@@ -462,6 +478,17 @@ class KeyPipeline {
 
   /// Modifiers held here.
   int get mods => KeyMods.ofAll(_down);
+
+  /// The key code currently sent for [code] under the active map.
+  String mapCode(String code) => mapKey(code, _activeMap);
+
+  /// The first held physical key matching the modifier [role], if any.
+  String? heldKey(int role) {
+    for (final code in _down) {
+      if (KeyMods.of(code) == role) return code;
+    }
+    return null;
+  }
 
   /// The remote's copy/paste modifier is held there (Ctrl on Windows,
   /// Command on a Mac, either when unknown), after mapping.

@@ -46,6 +46,17 @@ void main() {
       expect(mapKey('Delete', map), 'Backspace');
     });
 
+    test('app switch chord follows the remote host OS', () {
+      expect(appSwitchTargetModifier(KeyMods.alt, 'macos'), KeyMods.meta);
+      expect(appSwitchTargetModifier(KeyMods.meta, 'macos'), isNull);
+      expect(appSwitchTargetModifier(KeyMods.alt, 'windows'), isNull);
+      expect(appSwitchTargetModifier(KeyMods.meta, 'windows'), KeyMods.alt);
+      expect(appSwitchTargetModifier(KeyMods.meta, 'linux'), KeyMods.alt);
+      expect(appSwitchTargetModifier(KeyMods.alt | KeyMods.shift, 'macos'), KeyMods.meta);
+      expect(appSwitchTargetModifier(KeyMods.meta | KeyMods.alt, 'macos'), isNull);
+      expect(appSwitchTargetModifier(KeyMods.alt, 'ios'), isNull);
+    });
+
     test('only Mac→Windows and Windows→Mac are mapped', () {
       final s = KeyboardSettings()
         ..toWindows[KeyRole.meta] = KeyRole.control

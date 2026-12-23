@@ -152,6 +152,10 @@ final class KeyboardHookChannel: NSObject {
       snapshotLocalInputState()
     }
     capsGuardDeadline = ProcessInfo.processInfo.systemUptime + 1.5
+    // The HID layer may already have changed this Mac before the tap sees
+    // Caps Lock; restore at once so the local input source does not visibly
+    // toggle twice, then keep the timer for delayed system changes.
+    enforceLocalCapsGuard()
     guard capsGuardTimer == nil else { return }
     let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
       self?.enforceLocalCapsGuard()
@@ -270,7 +274,9 @@ final class KeyboardHookChannel: NSObject {
       passed.insert(code)
       return false
     }
-    if type.rawValue == CapsLockEvent.type, down { beginCapsGuard() }
+    if type.rawValue == CapsLockEvent.type {
+      if down { beginCapsGuard() } else if capsGuardDeadline > 0 { enforceLocalCapsGuard() }
+    }
     channel.invokeMethod("event", arguments: ["kind": "key", "code": name, "down": down, "repeat": repeating])
     return true
   }
