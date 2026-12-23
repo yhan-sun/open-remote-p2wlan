@@ -12,6 +12,7 @@ final class InputInjector {
   private var pressed = Set<CGKeyCode>()
   private var buttons = Set<Int>()
   private var capsDownAt: TimeInterval?
+  private var lastCapsToggleAt: TimeInterval = 0
   private var lastPosition = CGPoint.zero
   private var lastClick: (button: Int, position: CGPoint, time: TimeInterval, count: Int64)?
   private let display: CGDirectDisplayID
@@ -194,7 +195,12 @@ final class InputInjector {
     capsDownAt = nil
     let held = ProcessInfo.processInfo.systemUptime - started
     if held < 0.5 {
-      CapsLockSupport.toggleInputSource()
+      // Ignore duplicate Caps Lock pairs that arrive within a single tap.
+      let now = ProcessInfo.processInfo.systemUptime
+      if now - lastCapsToggleAt >= 0.12 {
+        lastCapsToggleAt = now
+        CapsLockSupport.toggleInputSource()
+      }
     } else {
       // Press-and-hold toggles Caps Lock (uppercase) on macOS.
       let current = CapsLockSupport.hidLockState() ?? false
