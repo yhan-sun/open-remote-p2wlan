@@ -27,6 +27,10 @@ final class KeyboardHookChannel: NSObject {
   private var exceptions: [(mods: Int, key: String)] = []
   /// Keys whose press went to the system: their release does too.
   private var passed = Set<CGKeyCode>()
+  private var savedCapsLock: Bool?
+  private var savedInputSource: String?
+  private var capsGuardTimer: Timer?
+  private var capsGuardDeadline: TimeInterval = 0
   private var wanted = false
   private var active = false
   private var observers: [NSObjectProtocol] = []
@@ -91,6 +95,7 @@ final class KeyboardHookChannel: NSObject {
   }
 
   private func stop() {
+    leaveRemote()
     wanted = false
     observers.forEach(NotificationCenter.default.removeObserver)
     observers.removeAll()
@@ -124,8 +129,60 @@ final class KeyboardHookChannel: NSObject {
   private func notifyActiveChanged(_ on: Bool) {
     guard on != active else { return }
     active = on
-    if !on { passed.removeAll() }
+    if on {
+      snapshotLocalInputState()
+    } else {
+      passed.removeAll()
+      leaveRemote()
+    }
     channel.invokeMethod("event", arguments: ["kind": "active", "active": on])
+  }
+
+  /// The HID layer can change this Mac's input source/Caps Lock before the
+  /// event tap sees Caps Lock. Record the baseline when the remote window
+  /// takes keys so a swallowed Caps Lock does not switch the local input.
+  private func snapshotLocalInputState() {
+    savedCapsLock = CapsLockSupport.hidLockState()
+      ?? CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+    savedInputSource = CapsLockSupport.currentInputSourceID()
+  }
+
+  private func beginCapsGuard() {
+    if savedCapsLock == nil || savedInputSource == nil {
+      snapshotLocalInputState()
+    }
+    capsGuardDeadline = ProcessInfo.processInfo.systemUptime + 1.5
+    guard capsGuardTimer == nil else { return }
+    let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+      self?.enforceLocalCapsGuard()
+    }
+    capsGuardTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  private func enforceLocalCapsGuard() {
+    if let saved = savedCapsLock, let current = CapsLockSupport.hidLockState(), current != saved {
+      CapsLockSupport.setHIDLockState(saved)
+    }
+    if let source = savedInputSource {
+      CapsLockSupport.restoreInputSource(id: source)
+    }
+    if ProcessInfo.processInfo.systemUptime >= capsGuardDeadline {
+      stopCapsGuard()
+    }
+  }
+
+  private func stopCapsGuard() {
+    capsGuardTimer?.invalidate()
+    capsGuardTimer = nil
+    capsGuardDeadline = 0
+  }
+
+  private func leaveRemote() {
+    if capsGuardTimer != nil { enforceLocalCapsGuard() }
+    stopCapsGuard()
+    savedCapsLock = nil
+    savedInputSource = nil
   }
 
   /// Enables the tap only while the window is in front.
@@ -213,6 +270,7 @@ final class KeyboardHookChannel: NSObject {
       passed.insert(code)
       return false
     }
+    if type.rawValue == CapsLockEvent.type, down { beginCapsGuard() }
     channel.invokeMethod("event", arguments: ["kind": "key", "code": name, "down": down, "repeat": repeating])
     return true
   }

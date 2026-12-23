@@ -11,6 +11,7 @@ import Foundation
 final class InputInjector {
   private var pressed = Set<CGKeyCode>()
   private var buttons = Set<Int>()
+  private var capsDownAt: TimeInterval?
   private var lastPosition = CGPoint.zero
   private var lastClick: (button: Int, position: CGPoint, time: TimeInterval, count: Int64)?
   private let display: CGDirectDisplayID
@@ -74,6 +75,7 @@ final class InputInjector {
     }
     for button in buttons { mouse(button, down: false, at: lastPosition) }
     lastClick = nil
+    capsDownAt = nil
   }
 
   private var modifiers: CGEventFlags {
@@ -150,9 +152,7 @@ final class InputInjector {
     if down { pressed.insert(code) } else { pressed.remove(code) }
     if code == CapsLockEvent.keyCode {
       guard !repeated else { return }
-      let event = CapsLockEvent.make(down: down)
-      InjectedInput.mark(event)
-      event?.post(tap: .cghidEventTap)
+      handleCapsLock(down: down)
       return
     }
     if repeated && Self.modifiers[code] != nil { return }
@@ -174,6 +174,32 @@ final class InputInjector {
     event?.flags = flags
     InjectedInput.mark(event)
     event?.post(tap: .cghidEventTap)
+  }
+
+  /// A real Caps Lock press either switches the input source (short tap when
+  /// that preference is on) or toggles the HID lock state. Posting a plain
+  /// FlagsChanged or the NX system event cannot reach both behaviours.
+  private func handleCapsLock(down: Bool) {
+    if down {
+      if CapsLockSupport.switchInputSourceEnabled() {
+        capsDownAt = ProcessInfo.processInfo.systemUptime
+      } else {
+        let current = CapsLockSupport.hidLockState()
+          ?? CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        CapsLockSupport.setHIDLockState(!current)
+      }
+      return
+    }
+    guard let started = capsDownAt else { return }
+    capsDownAt = nil
+    let held = ProcessInfo.processInfo.systemUptime - started
+    if held < 0.5 {
+      CapsLockSupport.toggleInputSource()
+    } else {
+      // Press-and-hold toggles Caps Lock (uppercase) on macOS.
+      let current = CapsLockSupport.hidLockState() ?? false
+      CapsLockSupport.setHIDLockState(!current)
+    }
   }
 
   private static let keypadKeys: Set<CGKeyCode> = [65, 67, 69, 71, 75, 76, 78, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92]

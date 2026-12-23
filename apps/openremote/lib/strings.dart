@@ -1844,8 +1844,8 @@ class S {
   String get keyboardPermissionTitle =>
       _t('需要辅助功能权限', 'Accessibility permission needed');
   String get keyboardPermissionBody => _t(
-    '要把 ⌘Space、⌘Tab 等系统快捷键发给被控端，请在「系统设置 › 隐私与安全性 › 辅助功能」中允许开源远控。授权后回到远控窗口即可生效。',
-    'To send system shortcuts such as ⌘Space and ⌘Tab to the remote, allow Open Remote in System Settings › Privacy & Security › Accessibility, then return to the session window.',
+    '要把 ⌘Space、⌘Tab、Caps Lock 等系统快捷键和输入法切换发给被控端，请在「系统设置 › 隐私与安全性 › 辅助功能」中允许开源远控。授权后回到远控窗口即可生效。',
+    'To send system shortcuts and Caps Lock input switching to the remote, allow Open Remote in System Settings › Privacy & Security › Accessibility, then return to the session window.',
   );
   String get openSystemSettings => _t('打开系统设置', 'Open System Settings');
   String get sasNeedsService => _t(

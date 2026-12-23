@@ -216,7 +216,11 @@ extension _RemoteScreenInput on RemoteScreenState {
     final code = remoteKeyCode(e.physicalKey);
     // The desktop hook receives the real press and release. macOS can also
     // deliver synthesized Flutter events when the Caps Lock state changes.
-    if (code == 'CapsLock' && ORKeyboardHook.supported && defaultTargetPlatform != TargetPlatform.linux) {
+    // Only drop them while the hook is actually active; without the hook
+    // (permission missing, toggle off, or startup pending) this event is the
+    // only path to the remote, and leaving it to macOS switches this Mac's
+    // input source instead of the remote's.
+    if (code == 'CapsLock' && _hooked && ORKeyboardHook.supported && defaultTargetPlatform != TargetPlatform.linux) {
       return KeyEventResult.ignored;
     }
     if (code == null) {
