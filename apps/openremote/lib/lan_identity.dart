@@ -44,21 +44,26 @@ class LanIdentity {
   };
 
   Future<String> load({required bool hasPairs}) async {
-    final stored = macOS ? _prefs.getString(_reference) : null;
-    // A self-signed macOS upgrade can require a Keychain prompt. An
-    // installation with no local trust should be able to browse immediately.
-    if (macOS && !hasPairs) {
-      return _provisional ??= _hex(32);
-    }
-    final args = _args(stored ?? _slot(deviceId), managed: stored != null);
+    // macOS keeps the LAN seed in the helper's owner-only file (like Linux),
+    // so app rebuilds never touch the login keychain or ask for its password.
+    if (macOS) return '';
+    final args = _args(_slot(deviceId), managed: false);
     final old = await _channel.invokeMethod<Object?>('unlockVaultRead', args);
     if (old is String && _valid.hasMatch(old)) return old;
-    if (hasPairs || stored != null || old != null && old != false) {
+    if (hasPairs || old != null && old != false) {
       throw const LanIdentityUnavailable();
     }
     final seed = _hex(32);
     await _write(args, seed);
     return seed;
+  }
+
+  /// Drop the pre-file-storage macOS keychain reference without reading it.
+  /// The old keychain item is left untouched (and is never prompted for).
+  Future<void> removeLegacyMacReference() async {
+    if (macOS && _prefs.containsKey(_reference)) {
+      await _prefs.remove(_reference);
+    }
   }
 
   static Future<void> _write(Map<String, Object> args, String seed) async {
@@ -74,6 +79,7 @@ class LanIdentity {
   /// The key that authenticated discovery and the confirmation code must
   /// be durable before we tell the peer that the user approved.
   Future<void> confirm() async {
+    if (macOS) return;
     final seed = _provisional;
     if (seed == null) return;
     final previous = _prefs.getString(_reference);

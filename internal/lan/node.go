@@ -112,8 +112,8 @@ type node struct {
 func token() string          { b := make([]byte, 30); rand.Read(b); return "lan:" + hex.EncodeToString(b) }
 func (n *node) emit(e event) { n.outMu.Lock(); defer n.outMu.Unlock(); n.send(e) }
 func newNode(ctx context.Context, cmd command, send func(event)) (*node, error) {
-	if cmd.Seed == "" && runtime.GOOS == "linux" && cmd.Device.valid() {
-		saved, err := linuxSeed(cmd.Device.ID)
+	if cmd.Seed == "" && (runtime.GOOS == "linux" || runtime.GOOS == "macos") && cmd.Device.valid() {
+		saved, err := fileSeed(cmd.Device.ID)
 		if err != nil {
 			return nil, err
 		}

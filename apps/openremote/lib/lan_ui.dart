@@ -410,6 +410,14 @@ class _LanList extends StatelessWidget {
             ),
           ],
         ),
+        if (lan.identityMigrated) ...[
+          const SizedBox(height: ORSpace.sm),
+          Text(
+            s.lanIdentityMigrated,
+            style: text.label,
+            textAlign: TextAlign.center,
+          ),
+        ],
         const SizedBox(height: ORSpace.sm),
         if (mobile) ...[
           for (var i = 0; i < rows.length; i++) ...[

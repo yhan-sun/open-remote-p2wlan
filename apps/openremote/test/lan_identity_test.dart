@@ -46,55 +46,26 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
-  test(
-    'an unpaired Mac never requests an unlock credential on startup',
-    () async {
-      final key = LanIdentity(prefs, id, macOS: true);
-      final seed = await key.load(hasPairs: false);
-      expect(seed, matches(r'^[a-f0-9]{64}$'));
-      expect(await key.load(hasPairs: false), seed);
-      expect(calls, isEmpty);
-      expect(prefs.getKeys(), isEmpty);
-      await key.confirm();
-      await key.confirm();
-      expect(calls.single.method, 'unlockVaultWrite');
-      expect((calls.single.arguments as Map)['purpose'], 'lan');
-      expect(prefs.getString(prefs.getKeys().single), isNot(seed));
-      final next = LanIdentity(prefs, id, macOS: true);
-      expect(await next.load(hasPairs: true), seed);
-      expect(calls.last.method, 'unlockVaultRead');
-      locked = true;
-      await expectLater(
-        next.load(hasPairs: true),
-        throwsA(isA<LanIdentityUnavailable>()),
-      );
-      expect(store.values.single, seed);
-      expect(calls.last.method, 'unlockVaultRead');
-    },
-  );
-
-  test('declined vault storage prevents approval and permits retry', () async {
+  test('Mac identity lives in the helper file and never touches the keychain', () async {
+    await prefs.setString('lan.identity.mac.v1', 'legacy-slot');
     final key = LanIdentity(prefs, id, macOS: true);
-    final seed = await key.load(hasPairs: false);
-    locked = true;
-    await expectLater(key.confirm(), throwsA(isA<LanIdentityUnavailable>()));
-    expect(prefs.getKeys(), isEmpty);
-    locked = false;
+    await key.removeLegacyMacReference();
+    expect(prefs.containsKey('lan.identity.mac.v1'), isFalse);
+    expect(await key.load(hasPairs: false), '');
+    expect(await key.load(hasPairs: true), '');
     await key.confirm();
-    expect(store.values.single, seed);
+    await key.confirm();
+    expect(calls, isEmpty);
+    expect(store, isEmpty);
   });
 
-  test('legacy paired identities are read without replacement', () async {
-    final existing = LanIdentity(prefs, id, macOS: true);
-    await expectLater(
-      existing.load(hasPairs: true),
-      throwsA(isA<LanIdentityUnavailable>()),
-    );
-    expect(calls.single.method, 'unlockVaultRead');
-    final seed = 'e' * 64;
-    store['null:01234567-89ab-cdef-0123-456789abcdef'] = seed;
-    expect(await existing.load(hasPairs: true), seed);
-    expect(store, hasLength(1));
+  test('declined native vault storage prevents approval and permits retry', () async {
+    final key = LanIdentity(prefs, id, macOS: false);
+    final seed = await key.load(hasPairs: false);
+    locked = true;
+    await expectLater(key.load(hasPairs: true), throwsA(isA<LanIdentityUnavailable>()));
+    expect(store.values.single, seed);
+    expect(calls.last.method, 'unlockVaultRead');
   });
 
   test(

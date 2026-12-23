@@ -117,6 +117,7 @@ class LanDirectory with WidgetsBindingObserver {
   late final LanIdentity _identity;
   bool identityUnavailable = false;
   static const _store = 'lan.pairs.v1', _share = 'lan.visible.v1';
+  static const _macFileIdentity = 'lan.identity.file.v1';
   final paired = <String, LanPeer>{}, seen = <String, LanPeer>{};
   final _manual = <String>{};
   String? _requestedAddress;
@@ -126,6 +127,7 @@ class LanDirectory with WidgetsBindingObserver {
   String origin = '', hostToken = '';
   bool visible = false, failed = false, discoverFailed = false;
   String? pairing;
+  bool identityMigrated = false;
   String? question;
   Future<bool> Function(LanPeer, String, bool)? confirm;
   VoidCallback? dismiss;
@@ -179,6 +181,18 @@ class LanDirectory with WidgetsBindingObserver {
     _prefs = prefs;
     _device = d;
     _identity = LanIdentity(prefs, d.id, macOS: Platform.isMacOS);
+    if (Platform.isMacOS) {
+      await _identity.removeLegacyMacReference();
+      if (prefs.getBool(_macFileIdentity) != true) {
+        if ((prefs.getStringList(_store) ?? const []).isNotEmpty) {
+          // The old keychain identity cannot be read without a password
+          // prompt. Start a fresh owner-only file identity and pair again.
+          await prefs.remove(_store);
+          identityMigrated = true;
+        }
+        await prefs.setBool(_macFileIdentity, true);
+      }
+    }
     visible = ORRemote.supported && (prefs.getBool(_share) ?? true);
     for (final raw in prefs.getStringList(_store) ?? const <String>[]) {
       try {
@@ -220,8 +234,9 @@ class LanDirectory with WidgetsBindingObserver {
         failed = discoverFailed = false;
         changed();
       }
-      // Linux keeps its per-installation key inside the native helper.
-      final seed = Platform.isLinux
+      // Linux/macOS keep their per-installation key inside the native helper's
+      // owner-only file; other platforms use the native secure vault.
+      final seed = Platform.isLinux || Platform.isMacOS
           ? ''
           : await _identity.load(hasPairs: paired.isNotEmpty);
       final name = await resolveLocalDeviceName().timeout(

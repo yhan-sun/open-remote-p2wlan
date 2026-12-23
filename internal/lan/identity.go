@@ -13,8 +13,9 @@ import (
 	"path/filepath"
 )
 
-// Linux has no bundled native vault. Use an owner-only per-installation key.
-func linuxSeed(id string) (string, error) {
+// Linux and macOS have no bundled vault for the LAN helper seed. Use an
+// owner-only per-installation key keyed by the device ID.
+func fileSeed(id string) (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err

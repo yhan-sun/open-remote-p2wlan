@@ -105,6 +105,10 @@ class S {
     '无法读取配对密钥，请检查存储权限',
     'Check secure storage permissions',
   );
+  String get lanIdentityMigrated => _t(
+    '已切换为新的本地配对身份，旧配对已失效。请重新与设备配对。',
+    'Local pairing identity changed; old pairs were cleared. Pair your devices again.',
+  );
   String get lanFailure => _t(
     '连接失败，请确认两端在同一局域网',
     'Connect both devices to the same LAN',
