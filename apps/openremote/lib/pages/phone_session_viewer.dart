@@ -571,7 +571,7 @@ extension _SessionViewer on _PhoneSessionPageState {
           _phase = RemotePhase.failed;
           _error = hostUnavailable
               ? S.of(context).routeHostUnavailable
-              : problem ?? switchError ?? rawError ?? '连接失败';
+              : problem ?? switchError ?? rawError ?? S.of(context).remoteFailed;
           _assistProblem = problem;
         });
         if (problem != null) unawaited(_retryAssistCode(problem));
