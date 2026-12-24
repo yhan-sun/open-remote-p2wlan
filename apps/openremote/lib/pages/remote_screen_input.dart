@@ -81,6 +81,7 @@ extension _RemoteScreenInput on RemoteScreenState {
       start.then((result) {
         if (_hookStart != start) return;
         _hookStart = null;
+        AppLogger.log('keyboard_hook', {'state': result});
         if (result == 'ok') {
           _hooked = true;
         } else if (_wantsHook && result != 'unsupported') {
@@ -239,8 +240,15 @@ extension _RemoteScreenInput on RemoteScreenState {
     // (permission missing, toggle off, or startup pending) this event is the
     // only path to the remote, and leaving it to macOS switches this Mac's
     // input source instead of the remote's.
-    if (code == 'CapsLock' && _hooked && ORKeyboardHook.supported && defaultTargetPlatform != TargetPlatform.linux) {
-      return KeyEventResult.ignored;
+    if (code == 'CapsLock') {
+      // With the hook, only its single physical pair goes to the remote.
+      // Without it, Flutter can still synthesize extra pairs when macOS
+      // syncs the lock/input-source state; forwarding those toggles the
+      // remote twice and back.
+      if (e.synthesized) return KeyEventResult.ignored;
+      if (_hooked && ORKeyboardHook.supported && defaultTargetPlatform != TargetPlatform.linux) {
+        return KeyEventResult.ignored;
+      }
     }
     if (code == null) {
       return _control && _viewer != null

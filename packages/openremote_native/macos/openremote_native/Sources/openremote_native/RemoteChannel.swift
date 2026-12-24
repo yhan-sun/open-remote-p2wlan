@@ -362,17 +362,25 @@ final class RemoteChannel {
       let paneArg = args["pane"] as? String ?? "input"
       let kind: PermissionGuidePanel.Kind
       let pane: String
+      let tccService: String
       switch paneArg {
       case "screen":
         kind = .screen
         pane = "Privacy_ScreenCapture"
+        tccService = "ScreenCapture"
       case "fullDisk", "full_disk":
         kind = .fullDisk
         pane = "Privacy_AllFiles"
+        tccService = "SystemPolicyAllFiles"
       default:
         kind = .input
         pane = "Privacy_Accessibility"
+        tccService = "Accessibility"
       }
+      // Ad-hoc local builds change their code hash on every update. macOS
+      // keeps the old toggle visible as ON but no longer trusts the new
+      // binary, so reset the stale entry before sending the user to Settings.
+      Self.resetPermissionEntry(tccService)
       if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
         NSWorkspace.shared.open(url)
       }
@@ -386,6 +394,14 @@ final class RemoteChannel {
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  private static func resetPermissionEntry(_ service: String) {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+    task.arguments = ["reset", service, Bundle.main.bundleIdentifier ?? "org.openremote.app"]
+    try? task.run()
+    task.waitUntilExit()
   }
 
   static func relaunchApp() {
