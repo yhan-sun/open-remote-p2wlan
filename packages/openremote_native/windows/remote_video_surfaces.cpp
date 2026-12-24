@@ -251,6 +251,7 @@ struct VideoSurfaces::Impl {
     latest_w = w;
     latest_h = h;
     sizes[slot] = {w, h};
+    // strategy: W10
     if (fifo) {
       pending.push_back(slot);
       if (pending.size() > 2) pending.pop_front();
@@ -276,7 +277,9 @@ struct VideoSurfaces::Impl {
       if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return nullptr;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.CPUAccessFlags = 0;
-      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      // A video processor input view permits zero bind flags. A shader-only
+      // texture can fail CreateVideoProcessorInputView with E_INVALIDARG.
+      desc.BindFlags = 0;
       if (FAILED(device->CreateTexture2D(&desc, nullptr, &upload))) {
         desc.BindFlags = D3D11_BIND_RENDER_TARGET;
         if (FAILED(device->CreateTexture2D(&desc, nullptr, &upload))) return nullptr;

@@ -60,15 +60,7 @@ class _StatusOverlay extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (busy && update?.progress == null)
-                ORLoadingState(
-                  padding: EdgeInsets.zero,
-                  size: 28,
-                  strokeWidth: 2.5,
-                  color: Colors.white,
-                  textColor: Colors.white,
-                  textStyle: t.bodyStrong,
-                  message: title,
-                )
+                SessionConnectingCard(label: title)
               else ...[
                 if (!busy)
                   Icon(
