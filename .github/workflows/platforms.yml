@@ -220,6 +220,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358'
@@ -246,5 +247,21 @@ jobs:
           OPENREMOTE_ANDROID_CERT_SHA256=$(keytool -exportcert -alias verify -storepass verifyci \
             -keystore "$OPENREMOTE_ANDROID_KEYSTORE" | sha256sum | cut -d ' ' -f1)
           export OPENREMOTE_ANDROID_CERT_SHA256
+          mkdir -p "$HOME/.gradle"
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          systemProp.org.gradle.internal.repository.max.tentatives=6
+          systemProp.org.gradle.internal.repository.initial.backoff=2000
+          EOF
           cd apps/openremote
-          flutter build apk --release --no-pub --target-platform android-arm64
+          # Maven Central occasionally rate-limits shared runner IPs (HTTP 429).
+          # Retry with backoff instead of failing the whole platform build.
+          for attempt in 1 2 3 4; do
+            if flutter build apk --release --no-pub --target-platform android-arm64; then
+              break
+            fi
+            if [ "$attempt" = 4 ]; then
+              exit 1
+            fi
+            echo "Android build failed (attempt $attempt); retrying after backoff..."
+            sleep $((attempt * 30))
+          done
