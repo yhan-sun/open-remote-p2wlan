@@ -83,10 +83,12 @@ const AWDLRisk = "awdl-risk"
 // VideoFormat is advertised only by capture workers that implement format changes.
 // LimitWidth/LimitHeight are an aspect-fit bounding box, not a display-mode change.
 type QualityMessage struct {
-	AdaptationNotice bool               `json:"adaptationNotice,omitempty"`
-	AWDLRisk         *bool              `json:"awdlRisk,omitempty"`
-	Codec            string             `json:"codec,omitempty"`
-	Preference       string             `json:"preference,omitempty"`
+	AdaptationNotice bool   `json:"adaptationNotice,omitempty"`
+	AWDLRisk         *bool  `json:"awdlRisk,omitempty"`
+	Codec            string `json:"codec,omitempty"`
+	Preference       string `json:"preference,omitempty"`
+	// The encoder backend chosen together with Preference; empty is automatic.
+	PreferredBackend string             `json:"preferredBackend,omitempty"`
 	Codecs           []VideoCodecOption `json:"codecs,omitempty"`
 	Kind             string             `json:"kind"`
 	// Clock probes are optional and contain Unix microseconds (not RTP time).

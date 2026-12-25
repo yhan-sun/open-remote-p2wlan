@@ -26,14 +26,15 @@ class ReconnectWindow {
   bool _renewed = false;
 
   /// Time spent in the background does not count towards the deadline.
-  void renew(void Function() expired) {
+  void renew(void Function() expired, {bool first = false}) {
     end();
-    begin(expired);
+    begin(expired, first: first);
     _renewed = true;
   }
 
-  void begin(void Function() expired) {
-    _deadline ??= Timer(const Duration(seconds: 60), () {
+  /// A first connection gives up sooner: nothing is on screen to wait for.
+  void begin(void Function() expired, {bool first = false}) {
+    _deadline ??= Timer(Duration(seconds: first ? 20 : 60), () {
       end();
       expired();
     });
@@ -89,59 +90,103 @@ class ReconnectWindow {
     if (timedOut(event)) return background || _renewed;
     if (!active) return false;
     if (event['errorCode'] case final String code when code.isNotEmpty) {
-      return const {'device_offline', 'server_full', 'server_unavailable', 'relay_disabled'}.contains(code);
+      return const {
+        'device_offline',
+        'server_full',
+        'server_unavailable',
+        'relay_disabled',
+        'lan_unreachable',
+        'lan_no_answer',
+        // The host may still hold the session that just dropped.
+        'incoming_session',
+      }.contains(code);
     }
     return event['error'] == '设备不存在或已离线';
   }
 
   static const timeout = '网络中断，60 秒内未能恢复连接';
+  static const firstTimeout = '连接超时，请重试';
 }
 
 const _hostError = '被控端出错：';
 
 /// A failure on the controlled computer, in words. The raw text stays under
 /// "details".
-String _hostFailure(String raw, S? s) {
+String _hostFailure(String raw) {
   bool has(String pattern) => RegExp(pattern, caseSensitive: false).hasMatch(raw);
-  if (has('No interactive desktop')) return s?.connHostNoDesktop ?? '被控端没有可用的桌面，请先在电脑上登录';
-  if (has('still closing')) return s?.connHostClosing ?? '被控端的上一次远程连接还没有完全结束，请稍后重试';
-  if (has('snapshot or restore')) return s?.connHostLayout ?? '被控端无法读取显示器布局';
-  if (has('desktop helper')) return s?.connHostService ?? '被控端的系统助手已断开，请重试';
-  if (has('permission-screen')) return s?.connHostScreenPermission ?? '被控端没有录屏权限，请在电脑上允许';
-  if (has('encoder|编码')) return s?.connHostEncoder ?? '被控端无法启动视频编码器';
-  if (has('capture|采集|desktop|display|output|0x[0-9a-f]{8}')) return s?.connHostCapture ?? '被控端无法采集屏幕画面';
-  if (has('直连或中继')) return s?.connNoPath ?? '没有找到可用的直连或中继路径';
-  return RegExp(r'[\u4e00-\u9fff]').hasMatch(raw)
-      ? (s?.connHostError(raw) ?? '$_hostError$raw')
-      : (s?.connHostDisconnected ?? '被控端出错，连接已断开');
+  if (has('No interactive desktop')) return '被控端没有可用的桌面，请先在电脑上登录';
+  if (has('still closing')) return '被控端的上一次远程连接还没有完全结束，请稍后重试';
+  if (has('snapshot or restore')) return '被控端无法读取显示器布局';
+  if (has('desktop helper')) return '被控端的系统助手已断开，请重试';
+  if (has('permission-screen')) return '被控端没有录屏权限，请在电脑上允许';
+  if (has('encoder|编码')) return '被控端无法启动视频编码器';
+  if (has('capture|采集|desktop|display|output|0x[0-9a-f]{8}')) return '被控端无法采集屏幕画面';
+  if (has('直连或中继')) return '无法建立连接，请更换网络后重试';
+  return RegExp(r'[\u4e00-\u9fff]').hasMatch(raw) ? '$_hostError$raw' : '被控端出错，连接已断开';
 }
 
-/// [strings] localizes the friendly message; without it the Chinese text is
-/// returned for callers that have no build context (and for unit tests).
-String connectionMessage(String detail, [S? strings]) {
-  final s = strings;
+/// [connectionMessage] in the language of the interface.
+String connectionText(S s, String detail) {
+  final translated = s.reason(connectionMessage(detail));
+  if (translated != null) return translated;
+  // Preserve the raw host-error detail in English when it is not a known
+  // reason. The Chinese interface keeps the original detail above.
+  final raw = detail.startsWith(_hostError)
+      ? detail.substring(_hostError.length)
+      : detail.startsWith('Remote host error: ')
+      ? detail.substring('Remote host error: '.length)
+      : null;
+  if (raw != null && RegExp(r'[\u4e00-\u9fff]').hasMatch(raw)) {
+    return s.connHostError(raw);
+  }
+  return s.remoteFailed;
+}
+
+/// What a failed or ended session shows: what happened, then why or what to do.
+({String title, String? reason}) connectionFailure(
+  S s, {
+  required String device,
+  required bool connected,
+  required bool ended,
+  String? error,
+}) {
+  final reason = error == null ? null : connectionText(s, error);
+  if (ended && reason == null) return (title: s.remoteEnded, reason: null);
+  return (
+    title: connected ? s.connectionLost : s.cannotConnectTo(device),
+    reason: reason == s.remoteFailed ? null : reason,
+  );
+}
+
+/// Connecting again cannot help until the user signs in.
+bool signInExpired(String? error) => error?.contains('账号登录已失效') ?? false;
+
+String connectionMessage(String detail) {
   if (detail.startsWith(_hostError) || detail.startsWith('Remote host error: ')) {
     final raw = detail.startsWith(_hostError)
         ? detail.substring(_hostError.length)
         : detail.substring('Remote host error: '.length);
-    return _hostFailure(raw, s);
+    return _hostFailure(raw);
   }
   if (detail == 'No interactive desktop is available') {
-    return s?.connHostNoDesktop ?? '被控端没有可用的桌面，请先在电脑上登录';
+    return '被控端没有可用的桌面，请先在电脑上登录';
   }
-  if (detail.contains('TURN 中转')) return s?.connTurnDisabled ?? '服务器没有开启中转，请关闭“优先使用中转线路”后重试';
-  if (detail.contains('账号登录已失效')) return s?.connSessionExpired ?? '登录已失效，请重新登录';
-  if (detail.contains('证书')) return s?.connCertificate ?? '无法验证服务器证书，请检查服务器地址和系统时间';
-  if (detail.contains('传入会话')) return s?.connIncomingBusy ?? '其他设备正在控制这台电脑';
-  if (detail.contains('服务器连接数已满')) return s?.connServerFull ?? '服务器连接数已满，请稍后再试';
-  if (detail.contains('服务器暂时不可用')) return s?.connServerUnavailable ?? '服务器暂时不可用，请稍后再试';
-  if (detail.contains('no such host')) return s?.connDns ?? '无法解析服务器地址，请检查网络连接';
+  if (detail.contains('TURN 中转')) return '服务器没有开启中转，请关闭“优先使用中转线路”后重试';
+  if (signInExpired(detail)) return '登录已失效，请重新登录';
+  if (detail.contains('证书')) return '无法验证服务器证书，请检查服务器地址和系统时间';
+  if (detail == '设备不存在或已离线') return '设备不在线，请确认它已开机并打开 OpenRemote';
+  if (detail == '被控端拒绝连接或确认超时') return '对方未同意连接';
+  if (detail == '连接已结束或等待超时') return ReconnectWindow.firstTimeout;
+  if (detail.contains('直连或中继路径')) return '无法建立连接，请更换网络后重试';
+  if (detail.contains('传入会话')) return '其他设备正在控制这台电脑';
+  if (detail.contains('服务器连接数已满')) return '服务器连接数已满，请稍后再试';
+  if (detail.contains('服务器暂时不可用')) return '服务器暂时不可用，请稍后再试';
   if (RegExp(r'[a-zA-Z]{4,}').hasMatch(detail) &&
       (!RegExp(r'[\u4e00-\u9fff]').hasMatch(detail) ||
           detail.contains('WebSocket') ||
           detail.contains('dial tcp') ||
           detail.contains('context deadline'))) {
-    return s?.connFailed ?? '连接失败，请检查网络和服务器地址';
+    return '无法连接服务器，请检查网络和服务器地址';
   }
   return detail;
 }
@@ -150,7 +195,7 @@ Future<void> showConnectionDetail(BuildContext context, String detail) =>
     showOUDialog<void>(
       context,
       builder: (ctx) => ORDialog(
-        title: S.of(ctx).connectionDetails,
+        title: S.of(ctx).connectionDetailTitle,
         width: 420,
         actions: [
           ORButton(

@@ -1014,6 +1014,14 @@ class SessionWindowShellState extends State<SessionWindowShell> {
               closeMenu();
               unawaited(widget.client.dispatch(SessionCommand.setLocalCursor(local)));
             },
+      actualSize: shared.actualSize,
+      // Only the main window's single picture; the others always fit.
+      onActualSize: !shared.isLive || isChild || shared.multiScreenMode != MultiScreenMode.single
+          ? null
+          : (on) {
+              closeMenu();
+              unawaited(widget.client.dispatch(SessionCommand.setActualSize(on)));
+            },
       viewOnly: shared.viewOnly,
       onViewMode: !shared.isLive
           ? null

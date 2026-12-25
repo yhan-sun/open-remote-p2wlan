@@ -465,7 +465,7 @@ class _DesktopTerminalSessionsDialogState
   Widget build(BuildContext context) {
     final s = S.of(context);
     return ORDialog(
-      title: S.of(context).termRemoteTerminal,
+      title: s.termRemote,
       closeTooltip: s.close,
       width: 700,
       scrollBody: false,
@@ -1412,7 +1412,7 @@ class _SessionWindowAppState extends State<SessionWindowApp> {
       title: _isViewport
           ? (widget.arguments['title'] as String? ?? _name)
           : _isTerminal
-          ? (widget.arguments['terminalName'] as String? ?? windowS.termRemoteTerminal)
+          ? (widget.arguments['terminalName'] as String? ?? S.ofSystem.termRemote)
           : _isNotifications
           ? windowS.messageCenter
           : _isFiles

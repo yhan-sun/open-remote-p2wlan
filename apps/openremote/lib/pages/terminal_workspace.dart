@@ -40,7 +40,7 @@ Future<bool> terminalConfirm(
                   ),
                   const SizedBox(height: ORSpace.sm),
                   ORButton(
-                    label: S.of(c).cancel,
+                    label: S.of(context).cancel,
                     variant: ORButtonVariant.secondary,
                     expand: true,
                     size: ORButtonSize.large,
@@ -51,15 +51,15 @@ Future<bool> terminalConfirm(
             )
           : ORDialog(
               title: title,
-              closeTooltip: S.of(c).cancel,
+              closeTooltip: S.of(context).cancel,
               actions: [
                 ORButton(
-                  label: S.of(c).cancel,
+                  label: S.of(context).cancel,
                   variant: ORButtonVariant.secondary,
                   onPressed: () => Navigator.pop(c, false),
                 ),
                 ORButton(
-                  label: destructiveLabel ?? S.of(c).termConfirm,
+                  label: destructiveLabel ?? S.of(context).termConfirm,
                   variant: destructiveLabel == null
                       ? ORButtonVariant.primary
                       : ORButtonVariant.dangerPrimary,
@@ -185,15 +185,18 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
   }
 
   Future<void> _close(TerminalSession item) async {
-    final st = S.of(context);
     if (await terminalConfirm(
           context,
-          item.ended ? st.termDeleteHistoryConfirm : st.termCloseSessionConfirm,
           item.ended
-              ? st.termDeleteHistoryBody(item.name)
-              : st.termCloseSessionBody(item.name),
+              ? S.of(context).termDeleteHistoryTitle
+              : S.of(context).termCloseTitle,
+          item.ended
+              ? S.of(context).termDeleteHistoryHint(item.name)
+              : S.of(context).termCloseHint(item.name),
           desktop: widget.desktop,
-          destructiveLabel: item.ended ? st.termDeleteHistory : st.termCloseSession,
+          destructiveLabel: item.ended
+              ? S.of(context).termDeleteHistory
+              : S.of(context).termClose,
         ) &&
         mounted &&
         s.online) {
@@ -204,14 +207,13 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
   Widget _more(TerminalSession? item, {bool console = false}) => Builder(
     builder: (anchor) => ORIconButton(
       tooltip: console
-          ? S.of(anchor).termTerminalActions
-          : S.of(anchor).termMoreActions(item!.name),
+          ? S.of(context).termActions
+          : S.of(context).termMore(item!.name),
       icon: AppIcons.moreHoriz,
       size: 42,
       onPressed: () => showOUPopover<void>(
         anchor,
         builder: (menu) {
-          final sm = S.of(menu);
           ORMenuItem action(
             String label,
             IconData icon,
@@ -232,34 +234,38 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             entries: [
               if (console) ...[
                 action(
-                  sm.termCopySelection,
+                  S.of(context).termCopySelection,
                   AppIcons.copy,
                   () => s.render({'kind': 'copy'}),
                 ),
                 if (s.writable)
-                  action(sm.termPaste, AppIcons.paste, widget.paste),
-                action(sm.termFind, AppIcons.search, s.find),
+                  action(S.of(context).termPaste, AppIcons.paste, widget.paste),
+                action(S.of(context).termFind, AppIcons.search, s.find),
                 action(
-                  sm.termAppearance,
+                  S.of(context).termAppearance,
                   AppIcons.textFields,
                   () => _appearance(anchor),
                 ),
                 const ORMenuDivider(),
               ],
               if (item != null && s.online) ...[
-                action(sm.rename, AppIcons.edit, () => _rename(item)),
+                action(
+                  S.of(context).termRename,
+                  AppIcons.edit,
+                  () => _rename(item),
+                ),
                 if (!console && !item.ended)
                   action(
-                    sm.termHistoryReadOnly,
+                    S.of(context).termViewHistory,
                     AppIcons.history,
                     () => s.open(item, true),
                   ),
                 if (!console || !s.history)
                   action(
-                    item.ended ? sm.termDeleteHistory : sm.termCloseSession,
                     item.ended
-                        ? AppIcons.delete
-                        : AppIcons.stop,
+                        ? S.of(context).termDeleteHistory
+                        : S.of(context).termClose,
+                    item.ended ? AppIcons.delete : AppIcons.stop,
                     () => _close(item),
                     destructive: true,
                   ),
@@ -274,7 +280,6 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
   Future<void> _appearance(BuildContext context) async {
     Widget content(BuildContext context) => StatefulBuilder(
       builder: (context, update) {
-        final st = S.of(context);
         void change(String key, dynamic value) {
           update(() => s.changeAppearance(key, value));
         }
@@ -308,20 +313,23 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (!widget.desktop) ...[
-                Text(st.termAppearance, style: context.or.text.title),
+                Text(
+                  S.of(context).termAppearance,
+                  style: context.or.text.title,
+                ),
                 const SizedBox(height: ORSpace.md),
               ],
-              choices(st.termTheme, 'theme', {
-                'night': st.termThemeNight,
-                'light': st.termThemeLight,
-                'black': st.termThemeBlack,
+              choices(S.of(context).termTheme, 'theme', {
+                'night': S.of(context).termThemeNight,
+                'light': S.of(context).termThemeLight,
+                'black': S.of(context).termThemeBlack,
               }),
-              choices(st.termCursor, 'cursor', {
-                'block': st.termCursorBlock,
-                'bar': st.termCursorBar,
-                'underline': st.termCursorUnderline,
+              choices(S.of(context).termCursor, 'cursor', {
+                'block': S.of(context).termCursorBlock,
+                'bar': S.of(context).termCursorBar,
+                'underline': S.of(context).termCursorUnderline,
               }),
-              choices(st.termFontSize, 'size', {
+              choices(S.of(context).termFontSize, 'size', {
                 for (final n in {
                   10,
                   11,
@@ -335,13 +343,13 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                 }.toList()..sort())
                   n: '$n',
               }),
-              choices(st.termFont, 'font', {
+              choices(S.of(context).termFont, 'font', {
                 'JetBrains': 'JetBrains Mono',
-                'monospace': st.termSystemMonospace,
+                'monospace': S.of(context).termFontSystem,
                 for (final f in s.fonts) f: f,
               }),
               ORListRow(
-                title: st.termLigatures,
+                title: S.of(context).termLigatures,
                 trailing: ORSwitch(
                   value: s.appearance['liga'] as bool,
                   onChanged: (v) => change('liga', v),
@@ -387,17 +395,22 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
         ),
       );
 
-  Widget _connection(BuildContext context) {
-    final st = S.of(context);
-    return ORInfoBanner(
-    title: s.disconnected ? st.termDisconnectedTitle : s.error!,
-    message: s.disconnected ? s.error : null,
+  Widget _connection(BuildContext context) => ORInfoBanner(
+    title: s.disconnected
+        ? S.of(context).termDisconnected
+        : S.of(context).said(s.error!),
+    message: s.disconnected && s.error != null
+        ? S.of(context).said(s.error!)
+        : null,
     action: s.disconnected
-        ? ORButton(label: st.termReconnect, size: ORButtonSize.small, onPressed: s.retry)
+        ? ORButton(
+            label: S.of(context).fileReconnect,
+            size: ORButtonSize.small,
+            onPressed: s.retry,
+          )
         : null,
     onClose: s.disconnected ? null : s.dismissError,
   );
-  }
 
   Widget _desktopBar(
     BuildContext context,
@@ -435,14 +448,14 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
     );
   }
 
-  Widget _desktopSessionRow(BuildContext context, TerminalSession item) {
+  Widget _desktopSessionRow(TerminalSession item) {
     final open = s.ready ? () => s.open(item) : null;
     return ORCard(
       padding: EdgeInsets.zero,
       clip: true,
       child: ORListRow(
         title: item.name,
-        subtitle: _timestamp(context, item),
+        subtitle: _timestamp(item),
         onTap: open,
         trailing: _more(item),
       ),
@@ -453,7 +466,6 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
     final create = s.ready ? () => s.open() : null;
     final c = context.or.colors;
     final t = context.or.text;
-    final st = S.of(context);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -477,13 +489,13 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             if (s.online && s.listReady) ...[
               const ORPresenceDot(presence: ORPresence.online),
               const SizedBox(width: ORSpace.xs),
-              Text(st.termConnected, style: t.caption),
+              Text(S.of(context).termConnected, style: t.caption),
             ] else if (s.disconnected) ...[
               const ORPresenceDot(presence: ORPresence.offline),
               const SizedBox(width: ORSpace.xs),
-              Text(st.termDisconnected, style: t.caption),
+              Text(S.of(context).termOffline, style: t.caption),
             ] else ...[
-              Text(st.termConnecting, style: t.caption),
+              Text(S.of(context).termConnecting, style: t.caption),
             ],
           ],
         ),
@@ -492,9 +504,9 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
         const SizedBox(height: ORSpace.sm),
         Row(
           children: [
-            Expanded(child: Text(st.termSessionList, style: t.label)),
+            Expanded(child: Text(S.of(context).termSessions, style: t.label)),
             ORButton(
-              label: st.termCreateSession,
+              label: S.of(context).termCreate,
               icon: AppIcons.add,
               size: ORButtonSize.small,
               onPressed: create,
@@ -510,21 +522,28 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
           child: s.disconnected
               ? SingleChildScrollView(
                   child: OREmptyState(
-                    title: st.termDisconnectedTitle,
-                    message: s.error,
+                    title: S.of(context).termDisconnected,
+                    message: s.error == null
+                        ? null
+                        : S.of(context).said(s.error!),
                     icon: AppIcons.linkOff,
-                    action: ORButton(label: st.termReconnect, onPressed: s.retry),
+                    action: ORButton(
+                      label: S.of(context).fileReconnect,
+                      onPressed: s.retry,
+                    ),
                   ),
                 )
               : !s.listReady
               ? ORLoadingState(
                   padding: const EdgeInsets.symmetric(vertical: ORSpace.xl),
-                  message: s.reconnecting ? st.termReconnecting : st.termConnectingTerminal,
+                  message: s.reconnecting
+                      ? S.of(context).termReconnecting
+                      : S.of(context).termOpening,
                 )
               : s.items.isEmpty
               ? SingleChildScrollView(
                   child: OREmptyState(
-                    title: st.termNoTerminalSessions,
+                    title: S.of(context).termEmpty,
                     icon: AppIcons.terminal,
                   ),
                 )
@@ -532,8 +551,9 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                   primary: false,
                   shrinkWrap: true,
                   itemCount: s.items.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: ORSpace.sm),
-                  itemBuilder: (_, i) => _desktopSessionRow(context, s.items[i]),
+                  separatorBuilder: (_, _) =>
+                      const SizedBox(height: ORSpace.sm),
+                  itemBuilder: (_, i) => _desktopSessionRow(s.items[i]),
                 ),
         ),
       ],
@@ -543,10 +563,9 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
   Widget _desktopList(BuildContext context) {
     final create = s.ready ? () => s.open() : null;
     final t = context.or.text;
-    final st = S.of(context);
     return Column(
       children: [
-        _desktopBar(context, st.termRemoteTerminal),
+        _desktopBar(context, S.of(context).termRemote),
         Padding(
           padding: const EdgeInsets.fromLTRB(
             ORSpace.xl,
@@ -574,17 +593,17 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                       const SizedBox(width: ORSpace.md),
                       const ORPresenceDot(presence: ORPresence.online),
                       const SizedBox(width: ORSpace.xs),
-                      Text(st.termConnected, style: t.caption),
+                      Text(S.of(context).termConnected, style: t.caption),
                     ] else if (!s.disconnected) ...[
                       const SizedBox(width: ORSpace.md),
-                      Text(st.termConnecting, style: t.caption),
+                      Text(S.of(context).termConnecting, style: t.caption),
                     ],
                   ],
                 ),
               ),
               const SizedBox(width: ORSpace.md),
               ORButton(
-                label: st.termCreateSession,
+                label: S.of(context).termCreate,
                 size: ORButtonSize.small,
                 variant: ORButtonVariant.secondary,
                 onPressed: create,
@@ -606,19 +625,26 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
           child: s.disconnected
               ? SingleChildScrollView(
                   child: OREmptyState(
-                    title: st.termDisconnectedTitle,
-                    message: s.error,
+                    title: S.of(context).termDisconnected,
+                    message: s.error == null
+                        ? null
+                        : S.of(context).said(s.error!),
                     icon: AppIcons.linkOff,
-                    action: ORButton(label: st.termReconnect, onPressed: s.retry),
+                    action: ORButton(
+                      label: S.of(context).fileReconnect,
+                      onPressed: s.retry,
+                    ),
                   ),
                 )
               : !s.listReady
               ? ORLoadingState(
-                  message: s.reconnecting ? st.termReconnecting : st.termConnectingTerminal,
+                  message: s.reconnecting
+                      ? S.of(context).termReconnecting
+                      : S.of(context).termOpening,
                 )
               : s.items.isEmpty
               ? OREmptyState(
-                  title: st.termNoTerminalSessions,
+                  title: S.of(context).termEmpty,
                   icon: AppIcons.terminal,
                 )
               : ListView.separated(
@@ -631,26 +657,25 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                   itemCount: s.items.length,
                   separatorBuilder: (_, _) =>
                       const SizedBox(height: ORSpace.sm),
-                  itemBuilder: (context, i) => _desktopSessionRow(context, s.items[i]),
+                  itemBuilder: (context, i) => _desktopSessionRow(s.items[i]),
                 ),
         ),
       ],
     );
   }
 
-  String _timestamp(BuildContext context, TerminalSession item) {
+  String _timestamp(TerminalSession item) {
     final d = item.created;
     String two(int v) => v.toString().padLeft(2, '0');
-    return '${item.ended ? S.of(context).termEndedReadOnlyPrefix : ""}${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
+    return '${item.ended ? S.of(context).termEndedPrefix : ""}${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
   }
 
   Widget _list(BuildContext context) {
     final create = s.ready ? () => s.open() : null;
     final compact = MediaQuery.textScalerOf(context).scale(14) > 20;
-    final st = S.of(context);
     final header = ORTopBar(
       centerTitle: true,
-      backTooltip: st.termBackToDevice,
+      backTooltip: S.of(context).termBackToDevice,
       onBack: () => Navigator.maybePop(context),
       title: Text(
         widget.deviceName,
@@ -661,14 +686,14 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
       actions: [
         if (compact)
           ORIconButton(
-            tooltip: st.termCreateSession,
+            tooltip: S.of(context).termCreate,
             icon: AppIcons.add,
             onPressed: create,
             size: 42,
           )
         else
           ORButton(
-            label: st.termCreateSession,
+            label: S.of(context).termCreate,
             variant: create == null
                 ? ORButtonVariant.secondary
                 : ORButtonVariant.ghost,
@@ -684,10 +709,10 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
         ),
         if (s.showProgress && s.listReady && s.busy)
           ORLoadingState(
-            padding: const EdgeInsets.symmetric(vertical: ORSpace.md),
+            padding: EdgeInsets.symmetric(vertical: ORSpace.md),
             size: 22,
             strokeWidth: 2,
-            message: st.termOpeningTerminal,
+            message: S.of(context).termLaunching,
           ),
         Expanded(
           child: ORPullToRefresh(
@@ -700,16 +725,23 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                     hasScrollBody: false,
                     child: OREmptyState(
                       icon: AppIcons.error,
-                      title: st.termTerminalConnectionFailed,
-                      message: s.error,
-                      action: ORButton(label: st.retry, onPressed: s.retry),
+                      title: S.of(context).termFailed,
+                      message: s.error == null
+                          ? null
+                          : S.of(context).said(s.error!),
+                      action: ORButton(
+                        label: S.of(context).retry,
+                        onPressed: s.retry,
+                      ),
                     ),
                   )
                 else if (!s.listReady && s.showProgress)
                   SliverFillRemaining(
                     hasScrollBody: false,
                     child: ORLoadingState(
-                      message: s.reconnecting ? st.termReconnecting : st.termConnectingTerminal,
+                      message: s.reconnecting
+                          ? S.of(context).termReconnecting
+                          : S.of(context).termOpening,
                     ),
                   )
                 else if (s.error != null)
@@ -722,8 +754,11 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                     hasScrollBody: false,
                     child: OREmptyState(
                       icon: AppIcons.terminal,
-                      title: st.termNoTerminalSessions,
-                      action: ORButton(label: st.termNewTerminal, onPressed: create),
+                      title: S.of(context).termEmpty,
+                      action: ORButton(
+                        label: S.of(context).termNew,
+                        onPressed: create,
+                      ),
                     ),
                   ),
                 SliverPadding(
@@ -743,7 +778,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                             child: ORListRow(
                               title: item.name,
                               prominent: true,
-                              subtitle: _timestamp(context, item),
+                              subtitle: _timestamp(item),
                               onTap: create == null ? null : () => s.open(item),
                               trailing: create == null ? null : _more(item),
                             ),
@@ -770,14 +805,13 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
     child: Builder(
       builder: (context) {
         final c = context.or.colors;
-        final st = S.of(context);
         final item = s.current;
         final mobile = !widget.desktop;
         // Scaffold removes the inset from its resized body.
         final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
         final title = s.showProgress && s.reconnecting
-            ? st.reconnectingSession
-            : item?.name ?? widget.sessionName ?? st.termTerminal;
+            ? S.of(context).termReconnectingShort
+            : item?.name ?? widget.sessionName ?? S.of(context).terminal;
         final screenBg = s.appearance['theme'] == 'black'
             ? Colors.black
             : c.background;
@@ -789,7 +823,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
             ? ORTopBar(
                 useGlass: false,
                 onBack: () => Navigator.maybePop(context),
-                backTooltip: st.termBackToSessions,
+                backTooltip: S.of(context).termBackToSessions,
                 centerTitle: true,
                 title: Text(
                   title,
@@ -797,14 +831,17 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 actions: [
-                  if (canCollapse) ORIconButton(
-                    tooltip: _collapsed.value ? st.termExpandShortcuts : st.termCollapseShortcuts,
-                    icon: Icons.keyboard_alt_outlined,
-                    size: 44,
-                    onPressed: () => _collapsed.value = !_collapsed.value,
-                  ),
+                  if (canCollapse)
+                    ORIconButton(
+                      tooltip: _collapsed.value
+                          ? S.of(context).termShowBar
+                          : S.of(context).termHideBar,
+                      icon: Icons.keyboard_alt_outlined,
+                      size: 44,
+                      onPressed: () => _collapsed.value = !_collapsed.value,
+                    ),
                   ORIconButton(
-                    tooltip: st.termSwitchDesktop,
+                    tooltip: S.of(context).termToDesktop,
                     icon: AppIcons.cast,
                     size: 44,
                     onPressed: widget.onDesktop,
@@ -855,9 +892,9 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                           horizontal: ORSpace.md,
                           vertical: ORSpace.xs,
                         ),
-                        child: _notice(context, st.termInputRequest, [
-                          command(st.termDeny, 'deny'),
-                          command(st.termAllow, 'allow'),
+                        child: _notice(context, S.of(context).termTakeRequest, [
+                          command(S.of(context).deny, 'deny'),
+                          command(S.of(context).termAllow, 'allow'),
                         ]),
                       ),
                     if (s.searching) _SearchBar(sessions: s),
@@ -886,11 +923,14 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                           child: _notice(
                             context,
                             s.ended
-                                ? st.termSessionEndedReadOnly
+                                ? S.of(context).termEndedHistory
                                 : s.history
-                                ? st.termReadOnlyHistory
-                                : st.termReadOnlyOtherInput,
-                            [if (!s.ended && !s.history) command(st.termRequestControl, 'take')],
+                                ? S.of(context).termViewHistory
+                                : S.of(context).termReadOnly,
+                            [
+                              if (!s.ended && !s.history)
+                                command(S.of(context).termTake, 'take'),
+                            ],
                           ),
                         ),
                       if (controls.isNotEmpty)
@@ -913,7 +953,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                                     child: Opacity(
                                       opacity: showOverlay ? 0 : 1,
                                       child: Semantics(
-                                        label: st.termTerminalOutput,
+                                        label: S.of(context).termOutput,
                                         child: SizedBox.expand(
                                           child: mobile
                                               ? _PinchFontSize(
@@ -937,10 +977,12 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                                         child: SingleChildScrollView(
                                           child: OREmptyState(
                                             icon: AppIcons.error,
-                                            title: st.termTerminalConnectionFailed,
-                                            message: s.error,
+                                            title: S.of(context).termFailed,
+                                            message: s.error == null
+                                                ? null
+                                                : S.of(context).said(s.error!),
                                             action: ORButton(
-                                              label: st.retry,
+                                              label: S.of(context).retry,
                                               onPressed: s.retry,
                                             ),
                                           ),
@@ -952,8 +994,8 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                                       color: screenBg,
                                       child: ORLoadingState(
                                         message: s.history || s.ended
-                                            ? st.termLoadingHistory
-                                            : st.termConnectingTerminal,
+                                            ? S.of(context).termLoadingHistory
+                                            : S.of(context).termOpening,
                                       ),
                                     ),
                                 ],
@@ -962,7 +1004,8 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                       if (mobile &&
                           s.writable &&
                           !s.searching &&
-                          !(canCollapse && _collapsed.value) && toolbarRoom >= 60)
+                          !(canCollapse && _collapsed.value) &&
+                          toolbarRoom >= 60)
                         Padding(
                           padding: EdgeInsets.fromLTRB(
                             ORSpace.lg,
@@ -982,7 +1025,7 @@ class _TerminalWorkspaceState extends State<TerminalWorkspace> {
                               keyboardVisible: keyboardVisible,
                               confirmMultiline: (text) => terminalConfirm(
                                 context,
-                                st.termMultilineWarning,
+                                S.of(context).termMultilineWarning,
                                 text,
                               ),
                             ),
@@ -1139,25 +1182,24 @@ class _RenameSheetState extends State<_RenameSheet> {
   @override
   Widget build(BuildContext context) {
     final t = context.or.text;
-    final st = S.of(context);
     final count = '${_name.text.characters.length}/40';
     final counterStyle = t.caption.copyWith(
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     if (widget.desktop) {
       return ORDialog(
-        title: st.termRenameSession,
+        title: S.of(context).termRenameTitle,
         width: 400,
         scrollBody: false,
-        closeTooltip: st.cancel,
+        closeTooltip: S.of(context).cancel,
         actions: [
           ORButton(
-            label: st.cancel,
+            label: S.of(context).cancel,
             variant: ORButtonVariant.secondary,
             onPressed: () => Navigator.pop(context),
           ),
           ORButton(
-            label: st.save,
+            label: S.of(context).save,
             onPressed: _name.text.trim().isEmpty ? null : _save,
           ),
         ],
@@ -1165,11 +1207,11 @@ class _RenameSheetState extends State<_RenameSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(st.termEnterNewSessionName, style: t.label),
+            Text(S.of(context).termRenameHint, style: t.label),
             const SizedBox(height: ORSpace.md),
             ORTextField(
               controller: _name,
-              placeholder: st.termSessionName,
+              placeholder: S.of(context).termName,
               prefixIcon: AppIcons.edit,
               autofocus: true,
               inputFormatters: [LengthLimitingTextInputFormatter(40)],
@@ -1179,7 +1221,9 @@ class _RenameSheetState extends State<_RenameSheet> {
             const SizedBox(height: ORSpace.sm),
             Row(
               children: [
-                Expanded(child: Text(st.termMaxChars40, style: t.caption)),
+                Expanded(
+                  child: Text(S.of(context).termNameLimit, style: t.caption),
+                ),
                 Text(count, style: counterStyle),
               ],
             ),
@@ -1194,9 +1238,11 @@ class _RenameSheetState extends State<_RenameSheet> {
         children: [
           Row(
             children: [
-              Expanded(child: Text(st.termRenameSession, style: t.title)),
+              Expanded(
+                child: Text(S.of(context).termRenameTitle, style: t.title),
+              ),
               ORButton(
-                label: st.cancel,
+                label: S.of(context).cancel,
                 variant: ORButtonVariant.ghost,
                 onPressed: () => Navigator.pop(context),
               ),
@@ -1205,7 +1251,7 @@ class _RenameSheetState extends State<_RenameSheet> {
           const SizedBox(height: ORSpace.sm),
           ORTextField(
             controller: _name,
-            placeholder: st.termSessionName,
+            placeholder: S.of(context).termName,
             prefixIcon: AppIcons.edit,
             autofocus: true,
             inputFormatters: [LengthLimitingTextInputFormatter(40)],
@@ -1215,13 +1261,15 @@ class _RenameSheetState extends State<_RenameSheet> {
           const SizedBox(height: ORSpace.sm),
           Row(
             children: [
-              Expanded(child: Text(st.termMaxChars40, style: t.caption)),
+              Expanded(
+                child: Text(S.of(context).termNameLimit, style: t.caption),
+              ),
               Text(count, style: counterStyle),
             ],
           ),
           const SizedBox(height: ORSpace.md),
           ORButton(
-            label: st.save,
+            label: S.of(context).save,
             expand: true,
             onPressed: _name.text.trim().isEmpty ? null : _save,
           ),
@@ -1246,34 +1294,31 @@ class _SearchBarState extends State<_SearchBar> {
     'previous': previous,
   });
   @override
-  Widget build(BuildContext context) {
-    final st = S.of(context);
-    return Row(
+  Widget build(BuildContext context) => Row(
     children: [
       Expanded(
         child: ORTextField(
           autofocus: true,
-          placeholder: st.termSearchOutput,
+          placeholder: S.of(context).termFindHint,
           onChanged: (v) => query = v,
           onSubmitted: (_) => _search(false),
         ),
       ),
       ORIconButton(
-        tooltip: st.termPrevious,
+        tooltip: S.of(context).termPrevious,
         icon: AppIcons.chevronUp,
         onPressed: () => _search(true),
       ),
       ORIconButton(
-        tooltip: st.termNext,
+        tooltip: S.of(context).termNext,
         icon: AppIcons.chevronDown,
         onPressed: () => _search(false),
       ),
       ORIconButton(
-        tooltip: st.termCloseSearch,
+        tooltip: S.of(context).termCloseFind,
         icon: AppIcons.close,
         onPressed: widget.sessions.find,
       ),
     ],
   );
-  }
 }

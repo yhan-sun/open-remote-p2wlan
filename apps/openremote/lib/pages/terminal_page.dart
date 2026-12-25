@@ -574,10 +574,7 @@ class _TerminalPageState extends State<TerminalPage>
         'relayOnly': target.relayOnly,
       });
     } catch (_) {
-      _sessions.receive({
-        'kind': 'error',
-        'error': (mounted ? S.of(context) : S.ofSystem).termTerminalComponentFailed,
-      });
+      _sessions.receive({'kind': 'error', 'error': '无法启动终端组件'});
       offline();
     } finally {
       _connecting = false;
@@ -591,7 +588,6 @@ class _TerminalPageState extends State<TerminalPage>
     if (!mounted || args.length != 2 || args[1] is! Map) return;
     final data = Map<String, dynamic>.from(args[1] as Map);
     final action = args[0];
-    final st = S.of(context);
     if (action == 'screenReady') {
       final id = data['id'];
       if (id is String) _sessions.markScreenReady(id);
@@ -640,15 +636,17 @@ class _TerminalPageState extends State<TerminalPage>
           await Clipboard.setData(ClipboardData(text: data['text'] as String));
         case 'clipboard':
           final value = utf8.decode(base64Decode(data['data'] as String));
-          if (await _confirm(st.termAllowRemoteClipboard, value) && epoch == _epoch) {
+          if (await _confirm(S.of(context).termClipboardTitle, value) &&
+              epoch == _epoch) {
             await Clipboard.setData(ClipboardData(text: value));
           }
         case 'paste':
           if (!_sessions.writable) return;
           final value = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
           if (value == null || value.isEmpty || value.length > 65536) return;
+          if (!mounted) return;
           if (value.contains(RegExp(r'[\r\n\x1b]')) &&
-              !await _confirm(st.termPasteMayRunCommands, value)) {
+              !await _confirm(S.of(context).termPasteWarning, value)) {
             return;
           }
           if (epoch == _epoch &&
@@ -660,12 +658,12 @@ class _TerminalPageState extends State<TerminalPage>
           final url = Uri.tryParse(data['url'] as String);
           if (url != null &&
               {'http', 'https'}.contains(url.scheme) &&
-              await _confirm(st.termOpenExternalLink, url.toString())) {
+              await _confirm(S.of(context).termLinkTitle, url.toString())) {
             await launchUrl(url, mode: LaunchMode.externalApplication);
           }
       }
     } on FormatException {
-      _sessions.receive({'kind': 'error', 'error': st.termInvalidData});
+      _sessions.receive({'kind': 'error', 'error': '终端数据无效'});
     } finally {
       _dialog = false;
     }
@@ -676,14 +674,13 @@ class _TerminalPageState extends State<TerminalPage>
     future: _loaded,
     builder: (context, snapshot) {
       if (snapshot.hasError) {
-        final st = S.of(context);
         final errorView = OREmptyState(
           icon: AppIcons.error,
           title: Platform.isWindows
-              ? st.termLoadFailedWindows
-              : st.termLoadFailedResources,
+              ? S.of(context).termWebViewMissing
+              : S.of(context).termLoadFailed,
           action: ORButton(
-            label: st.retry,
+            label: S.of(context).retry,
             onPressed: () => setState(_loadResources),
           ),
         );

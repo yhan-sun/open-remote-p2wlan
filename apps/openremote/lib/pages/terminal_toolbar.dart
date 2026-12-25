@@ -48,16 +48,6 @@ const _arrows = {
   '←': AppIcons.back,
   '→': AppIcons.forward,
 };
-
-String _arrowTooltip(S s, String key) => switch (key) {
-  '↑' => s.termArrowUp,
-  '↓' => s.termArrowDown,
-  '←' => s.termArrowLeft,
-  '→' => s.termArrowRight,
-  _ => '',
-};
-
-String _keyLabel(S s, String key) => key == '粘贴' ? s.termPaste : key;
 const _preference = 'terminal.shortcutOrder';
 const _enterPreference = 'terminal.composerEnter';
 
@@ -124,36 +114,49 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
     final result = await showOUSheet<List<String>>(
       context,
       builder: (context) => StatefulBuilder(
-        builder: (context, change) {
-          final st = S.of(context);
-          return SingleChildScrollView(
+        builder: (context, change) => SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(st.termInputSettings, style: context.or.text.title),
+              Text(
+                S.of(context).termInputSettings,
+                style: context.or.text.title,
+              ),
               const SizedBox(height: ORSpace.md),
-              Text(st.termEnterWhileEditing, style: context.or.text.bodyStrong),
+              Text(
+                S.of(context).termReturnKey,
+                style: context.or.text.bodyStrong,
+              ),
               const SizedBox(height: ORSpace.sm),
               ORSegmented<_Enter>(
                 segments: [
-                  ORSegment(value: _Enter.send, label: st.termSend),
-                  ORSegment(value: _Enter.newline, label: st.termNewline),
-                  ORSegment(value: _Enter.submit, label: st.termSendAndNewline),
+                  ORSegment(value: _Enter.send, label: S.of(context).termSend),
+                  ORSegment(
+                    value: _Enter.newline,
+                    label: S.of(context).termNewline,
+                  ),
+                  ORSegment(
+                    value: _Enter.submit,
+                    label: S.of(context).termSubmit,
+                  ),
                 ],
                 value: enter,
                 onChanged: (mode) => change(() => enter = mode),
               ),
               const SizedBox(height: ORSpace.sm),
               Text(switch (enter) {
-                _Enter.send => st.termSendHint,
-                _Enter.newline => st.termNewlineHint,
-                _Enter.submit => st.termSendSubmitHint,
+                _Enter.send => S.of(context).termSendHint,
+                _Enter.newline => S.of(context).termNewlineHint,
+                _Enter.submit => S.of(context).termSubmitHint,
               }, style: context.or.text.label),
               const SizedBox(height: ORSpace.lg),
-              Text(st.termCustomizeKeys, style: context.or.text.bodyStrong),
+              Text(
+                S.of(context).termShortcuts,
+                style: context.or.text.bodyStrong,
+              ),
               const SizedBox(height: ORSpace.sm),
               Text(
-                st.termCustomizeKeysHint,
+                S.of(context).termShortcutsHint,
                 style: context.or.text.label,
               ),
               const SizedBox(height: ORSpace.md),
@@ -167,8 +170,10 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
                   ])
                     ORShortcutKey(
                       key: ValueKey(key),
-                      label: _keyLabel(st, key),
-                      tooltip: _arrows.containsKey(key) ? _arrowTooltip(st, key) : null,
+                      label: key == '粘贴' ? S.of(context).termPaste : key,
+                      tooltip: _arrows.containsKey(key)
+                          ? S.of(context).termArrow(key)
+                          : null,
                       icon: _arrows[key],
                       selected: chosen.contains(key),
                       onTap: () => change(() {
@@ -181,7 +186,7 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
               Row(
                 children: [
                   ORButton(
-                    label: st.termRestoreDefaults,
+                    label: S.of(context).termReset,
                     variant: ORButtonVariant.ghost,
                     onPressed: () => change(
                       () => chosen
@@ -191,7 +196,7 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
                   ),
                   const Spacer(),
                   ORButton(
-                    label: st.save,
+                    label: S.of(context).save,
                     onPressed: chosen.isEmpty
                         ? null
                         : () => Navigator.pop(context, chosen),
@@ -200,8 +205,7 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
               ),
             ],
           ),
-        );
-        },
+        ),
       ),
     );
     if (!mounted || result == null) return;
@@ -242,15 +246,15 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
       builder: (menu) => Theme(
         data: theme,
         child: ORDialog(
-          title: S.of(menu).termQuickPhrases,
+          title: S.of(context).termPhrases,
           actions: [
             ORButton(
-              label: S.of(menu).termInputSettings,
+              label: S.of(context).termInputSettings,
               variant: ORButtonVariant.ghost,
               onPressed: () => Navigator.pop(menu, ''),
             ),
           ],
-          closeTooltip: S.of(menu).cancel,
+          closeTooltip: S.of(context).cancel,
           child: Wrap(
             spacing: ORSpace.sm,
             runSpacing: ORSpace.sm,
@@ -337,7 +341,6 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
 
   Widget _composer(BuildContext context) {
     final c = context.or.colors;
-    final st = S.of(context);
     return ORShortcutSurface(
       expanded: true,
       child: Column(
@@ -407,19 +410,19 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
             children: [
               ORShortcutAction(
                 icon: AppIcons.close,
-                tooltip: st.termCancelEdit,
+                tooltip: S.of(context).termCancelEdit,
                 onPressed: () => setState(() => _compose = false),
               ),
               ORShortcutAction(
                 icon: AppIcons.notes,
-                tooltip: st.termQuickPhrases,
+                tooltip: S.of(context).termPhrases,
                 onPressed: () => _phrases(context),
               ),
               ValueListenableBuilder<TextEditingValue>(
                 valueListenable: _draft,
                 builder: (context, _, _) => ORShortcutAction(
                   icon: AppIcons.send,
-                  tooltip: st.termSendText,
+                  tooltip: S.of(context).termSendText,
                   primary: true,
                   onPressed: _canSend ? () => _send() : null,
                 ),
@@ -434,7 +437,6 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
   @override
   Widget build(BuildContext context) {
     final visible = widget.keyboardVisible;
-    final st = S.of(context);
     if (_collapsed) {
       return Align(
         alignment: Alignment.centerRight,
@@ -442,7 +444,7 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
         child: ORShortcutSurface(
           child: ORShortcutAction(
             icon: AppIcons.chevronUp,
-            tooltip: st.termExpandShortcuts,
+            tooltip: S.of(context).termExpandKeys,
             onPressed: () => setState(() => _collapsed = false),
           ),
         ),
@@ -460,13 +462,15 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
           keys: [
             for (final key in _order)
               ORShortcutKey(
-                label: _keyLabel(st, key),
+                label: key == '粘贴' ? S.of(context).termPaste : key,
                 width: _arrows.containsKey(key)
                     ? cell
                     : key == 'Ctrl+C'
                     ? interruptWidth
                     : null,
-                tooltip: _arrows.containsKey(key) ? _arrowTooltip(st, key) : null,
+                tooltip: _arrows.containsKey(key)
+                    ? S.of(context).termArrow(key)
+                    : null,
                 icon: _arrows[key],
                 selected:
                     key == 'Ctrl' && sessions.ctrl ||
@@ -478,7 +482,7 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
             const SizedBox(width: ORSpace.sm),
             ORShortcutAction(
               icon: AppIcons.sms,
-              tooltip: st.termEditInput,
+              tooltip: S.of(context).termCompose,
               size: cell,
               onPressed: _edit,
               onLongPress: () {
@@ -487,17 +491,17 @@ class _TerminalToolbarState extends State<TerminalToolbar> {
               },
             ),
             ORShortcutAction(
-              icon: visible
-                  ? AppIcons.keyboardHide
-                  : AppIcons.keyboardAlt,
-              tooltip: visible ? st.termHideKeyboard : st.termShowKeyboard,
+              icon: visible ? AppIcons.keyboardHide : AppIcons.keyboardAlt,
+              tooltip: visible
+                  ? S.of(context).termHideKeyboard
+                  : S.of(context).termShowKeyboard,
               size: cell,
               onPressed: () => _keyboard(!visible),
               onLongPress: _customize,
             ),
             ORShortcutAction(
               icon: AppIcons.chevronDown,
-              tooltip: st.termCollapseShortcuts,
+              tooltip: S.of(context).termCollapseKeys,
               size: cell,
               onPressed: () => setState(() => _collapsed = true),
             ),
