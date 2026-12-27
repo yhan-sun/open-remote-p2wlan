@@ -606,8 +606,12 @@ class S {
   String get virtualHeight => _t('高度（像素）', 'Height (px)');
   String get virtualDisplayDriver => _t('虚拟显示器', 'Virtual display');
   String get virtualDisplayDriverHint => _t(
-    '安装虚拟显示驱动后，显示器关闭或拔掉时也能远控（Windows 会确认一次驱动发布者）',
-    'With the driver, sessions work while the monitor is off or unplugged (Windows asks once to trust its publisher)',
+    '无显示器也能远控，需确认驱动发布者。',
+    'Control this PC without a monitor.',
+  );
+  String get virtualDisplayReadyHint => _t(
+    '驱动运行正常，支持无显示器远控。',
+    'Ready for control without a monitor.',
   );
   String get quality => _t('画质', 'Quality');
   String get videoSection => _t('画面', 'Picture');
@@ -784,7 +788,10 @@ class S {
   String updateVersion(String v) => _t('建议更新到新版本 $v', 'Update to $v');
   String updateAvailableVersion(String v) =>
       _t('发现新版本 $v', 'New version $v available');
-  String get viewOnGitHub => _t('前往 GitHub 查看', 'View on GitHub');
+  String get updateOpenPageFailed => _t(
+    '无法打开浏览器，已复制更新地址，请手动访问。',
+    'Could not open the browser. The update link has been copied.',
+  );
   String get updateNotes => _t(
     '· 新增手机端被控能力\n· 优化弱网下的画面流畅度\n· 控制中心支持自定义快捷键\n· 修复若干已知问题',
     '· Phones can now be controlled\n· Smoother video on weak networks\n· Custom shortcuts in control centre\n· Bug fixes',
@@ -1000,6 +1007,7 @@ class S {
       _t('无法连接 $device', "Can't connect to $device");
   String get connectionLost => _t('连接已断开', 'Disconnected');
   String connectingTo(String device) => _t('正在连接 $device…', 'Connecting to $device…');
+  String get preparingRemoteVideo => _t('已连接，正在准备远程画面…', 'Connected. Preparing the remote screen…');
   String get waitingApproval =>
       _t('等待对方接受', 'Waiting for the other side to accept');
   String get remoteFailed => _t('连接失败', 'Connection failed');
@@ -1065,12 +1073,12 @@ class S {
   String get startupPermissionsTitle => _t('开启被控权限', 'Enable host permissions');
   String hostSetupBody({required bool windows}) => windows
       ? _t(
-          '看屏幕和操作普通桌面现在就能用。下面几项按需安装，也可以以后在 设置 › 安全 里装。安装时 Windows 会请你确认。',
-          'Viewing and controlling the regular desktop already works. Install what you need below, now or later in Settings › Security. Windows asks you to approve each one.',
+          '桌面已可远控。以下组件可稍后在「设置 › 安全」安装。',
+          'Desktop control works now. Add options in Settings › Security.',
         )
       : _t(
-          '其他设备要远控这台 Mac，需要开启屏幕录制和辅助功能。其余几项按需开启，也可以以后在设置里处理。',
-          'Other devices need Screen Recording and Accessibility to control this Mac. The rest are optional and stay available in Settings.',
+          '远控这台 Mac 需开启屏幕录制和辅助功能，其余按需开启。',
+          'Remote control requires Screen Recording and Accessibility.',
         );
   String missingPermissionsBanner(List<String> names) => _t(
     '未开启被控权限（${names.join('、')}），远控或文件访问可能受限',
@@ -1083,24 +1091,49 @@ class S {
   String hostNeedsAttention(int count) => _t('还有 $count 项待处理', '$count item(s) need attention');
   String get hostNeedsAttentionHint => _t('请按下面清单逐项处理', 'Complete the items below');
   String get repair => _t('修复', 'Repair');
+  String get componentRecheck => _t('重新检测', 'Check again');
+  String get displayConflictHelp => _t('处理方法', 'Help');
+  String get displayConflictTitle => _t('使用 OpenRemote 虚拟屏', 'Use an OpenRemote virtual display');
+  String get displayConflictSteps => _t(
+    'OpenRemote 只管理自己安装的虚拟屏。\n'
+    '保留原驱动时，仍可远控实体屏。\n\n'
+    '移除原虚拟屏可能中断远控。确认不用后再切换。\n\n'
+    '1. 接好实体显示器，确认能在本机操作。\n'
+    '2. 在原软件中移除 MttVDD 虚拟屏组件。仅禁用无效。\n'
+    '3. 返回这里，点击「重新检测」，按提示安装。',
+    'OpenRemote only manages its own virtual displays. You can keep the existing driver and control a physical display.\n\n'
+    'Removing a display may disconnect you. Only switch if you no longer need it.\n\n'
+    '1. Connect a monitor and check that you can use this PC locally.\n'
+    '2. Remove MttVDD in the original app. Disabling it is not enough.\n'
+    '3. Return here, select Check again and follow the installation prompts.',
+  );
+  String get componentInstalling => _t('安装中，请确认 Windows 提示。', 'Installing. Approve the Windows prompt.');
+  String get displayNeedsService => _t('驱动已安装，请先处理上方的系统助手。', 'Set up the system helper above.');
   String get helperReady => _t('已就绪', 'Ready');
   String get secureDesktop => _t('锁屏和系统弹窗', 'Lock screen and system prompts');
   String get secureDesktopHint => _t(
-    '安装系统助手后，远控时也能看到并操作锁屏、登录界面和 UAC 弹窗',
-    'With the system helper, sessions can see and control the lock screen, sign-in screen and UAC prompts',
+    '通过系统助手控制锁屏、登录和 UAC 弹窗。',
+    'Control sign-in, lock screens and UAC prompts.',
   );
   String get install => _t('安装', 'Install');
   String get servicePathChanged => _t(
-    '服务指向另一目录。更新后将使用当前目录的程序。',
-    'The service uses another folder. Updating switches it to this copy.',
+    '助手在另一目录，更新后改用当前版本。',
+    'Update to use this copy of the helper.',
   );
 
   String hostInstallError(({String code, int? number}) issue) {
     final detail = switch (issue.code) {
-      'vdd_conflict' => _t(
-        '其他软件已安装 MttVDD，禁用后仍会冲突。原驱动未改动。',
-        'Another app owns MttVDD, even if disabled. Its driver was left unchanged.',
-      ),
+      'vdd_restart' => _t('请重启 Windows 后重新检测。', 'Restart Windows, then check again.'),
+      'vdd_arch' => _t('虚拟屏驱动仅支持 x64 Windows。', 'This driver requires x64 Windows.'),
+      'vdd_package' => _t('校验失败，请重新下载并完整解压。', 'Check failed. Extract a fresh copy.'),
+      'vdd_repair' => _t('驱动或配置不完整。', 'Driver setup incomplete.'),
+      'vdd_check' => _t('无法检测显示设备，请重试。', 'Display check failed. Retry.'),
+      'vdd_config' => _t('写入虚拟屏配置失败，请检查权限。', 'Cannot save settings. Check access.'),
+      'vdd_driver' => _t('无法绑定虚拟屏驱动。', 'Driver binding failed.'),
+      'vdd_pnp' => _t('设备管理器问题代码', 'Device Manager code'),
+      'vdd_disable' => _t('无法进入待机状态，请断开远控。', 'Standby failed. Disconnect first.'),
+      'vdd_busy' => _t('虚拟屏正在使用，请先断开远控。', 'In use. Disconnect before repair.'),
+      'vdd_conflict' => _t('已有其他 MttVDD 虚拟屏。', 'Another MttVDD is installed.'),
       'cancelled' => _t('已取消 Windows 安装确认。', 'Windows installation prompt cancelled.'),
       'access_denied' => _t('Windows 拒绝访问，请检查权限。', 'Access denied. Check permissions.'),
       'helper_missing' => _t('缺少 open-remote.exe，请完整解压。', 'Missing open-remote.exe. Extract the full package.'),
@@ -1115,7 +1148,7 @@ class S {
   }
 
   String get installFailed =>
-      _t('未安装（已取消或失败）', 'Not installed (cancelled or failed)');
+      _t('安装已取消或失败，请重试。', 'Setup cancelled or failed. Try again.');
   String get screenRecording => _t('屏幕录制', 'Screen Recording');
   String get screenRecordingHint =>
       _t('允许本账号的其他设备看到这台电脑的屏幕', 'Lets your other devices see this screen');
@@ -1125,7 +1158,7 @@ class S {
   String get fullDiskAccess => _t('完全磁盘访问权限', 'Full Disk Access');
   String get fullDiskAccessHint => _t(
     '允许远程文件传输直接访问桌面、下载与文档目录，避免被系统弹窗阻塞',
-    'Lets remote file transfer access Desktop, Downloads and Documents without system prompts',
+    'Transfer files in Desktop, Downloads and Documents without prompts.',
   );
   String get permissionGranted => _t('已授权', 'Allowed');
   String get grantPermission => _t('去授权', 'Allow');
@@ -1284,7 +1317,9 @@ class S {
     'Linux 被控端暂不支持远程麦克风',
     'Microphone forwarding is not yet supported on Linux hosts.',
   );
-  String micInstallOnHost({required bool windows, bool linux = false}) => linux
+  String micInstallOnHost({required bool windows, bool linux = false, bool downloading = false}) => downloading
+      ? _t('被控端正在下载虚拟麦克风驱动…', 'Downloading the microphone driver on the host…')
+      : linux
       ? micLinuxUnsupported
       : windows
       ? _t('请在被控 Windows 上确认安装 VB-CABLE', 'Confirm the VB-CABLE installation on the remote Windows PC.')
@@ -1292,17 +1327,71 @@ class S {
   String get micInstallButton => _t('在被控端安装', 'Install on remote device');
   String get micVirtualInput => _t('远程麦克风', 'Remote microphone');
   String get micSetupHint => _t(
-    '开启远程麦克风时，默认输入自动切到 BlackHole 2ch，接收主控端的麦克风声音。',
-    'When the remote microphone is on, this Mac uses BlackHole 2ch as its default input for audio from the controller.',
+    '开启时默认输入自动切换为 BlackHole 2ch。',
+    'Switches the default input to BlackHole 2ch.',
   );
   String get micWindowsSetupHint => _t(
-    '安装 VB-CABLE，让这台电脑接收主控端的麦克风声音。',
-    'Install VB-CABLE to receive microphone audio from the controller.',
+    '通过 VB-CABLE 接收主控端语音。',
+    'Receive mic audio via VB-CABLE.',
   );
+  String get micImportZip => _t('选择本地 VBCABLE_Driver_Pack46.zip', 'Choose a local VBCABLE_Driver_Pack46.zip');
+  String get micSoundSettings => _t('声音设置', 'Sound settings');
+  String get micWindowsReady => _t('CABLE Input 和 Output 均已启用。', 'Both VB-CABLE endpoints are active.');
+  String micSetupProgress(String? progress, {required bool windows}) {
+    if (!windows) return _t('正在准备 BlackHole 2ch，请在安装器中确认。', 'Preparing BlackHole 2ch. Confirm in Installer.');
+    final parts = progress?.split(' ') ?? const <String>[];
+    if (parts.length == 3 && parts.first == 'download') {
+      final bytes = int.tryParse(parts[1]) ?? 0;
+      final total = int.tryParse(parts[2]) ?? 0;
+      final pct = total > 0 ? ' · ${(100 * bytes ~/ total).clamp(0, 100)}%' : '';
+      return "${_t('正在下载 VB-CABLE', 'Downloading VB-CABLE')} · ${bytes ~/ 1024} KiB$pct";
+    }
+    return switch (progress) {
+      'detect' => _t('正在检测麦克风设备…', 'Checking microphone endpoints…'),
+      'verify' || 'verified' => _t('正在校验安装包…', 'Verifying the package…'),
+      _ => micConfirmLocalInstall(windows: true),
+    };
+  }
+
   String micConfirmLocalInstall({required bool windows}) => windows
       ? _t('请在 VB-CABLE 安装程序中确认安装。', 'Confirm the installation in VB-CABLE Setup.')
       : _t('请在 macOS 安装器中确认安装。', 'Confirm the installation in macOS Installer.');
+  // The local row already shows the available action. Keep the longer
+  // instructions for controllers that cannot see the host settings.
+  String micSetupError(String code, {required bool windows}) => switch (code) {
+    'mic-download-timeout' when windows => _t('下载超时，请检查代理或选本地 ZIP。', 'Timeout. Check proxy or use a ZIP.'),
+    'mic-download-timeout' => _t('下载超时，请检查网络或系统代理。', 'Timeout. Check network or proxy.'),
+    'mic-download-network' => _t('下载失败，请检查网络和代理。', 'Check your network and proxy.'),
+    'mic-download-proxy' => _t('代理连接失败，可选本地 ZIP。', 'Proxy failed. Try a local ZIP.'),
+    'mic-package-invalid' => _t('校验失败，请选官方原版 ZIP。', 'Use the original VB-CABLE ZIP.'),
+    'mic-setup-failed' => _t('安装失败，请查看安装窗口。', 'Setup failed. Check the installer.'),
+    'mic-cable-disabled' => _t('请启用 CABLE 输入和输出。', 'Enable CABLE I/O.'),
+    'mic-cable-partial' => _t('设备不完整或已断开。', 'Cable unavailable.'),
+    'mic-enumeration-failed' => _t('无法读取音频设备，请检查音频服务。', 'Check the audio service.'),
+    'windows-virtual-device-default-output' => _t('请将播放和通信输出改为扬声器或耳机。', 'Use speakers or headphones.'),
+    'windows-virtual-device-restart-required' => _t('安装后请重启 Windows 再检测。', 'After setup, restart Windows and retry.'),
+    'virtual-device-restart-required' => _t('请重启 Mac 后重新检测。', 'Restart this Mac, then check again.'),
+    _ => microphoneError(code),
+  };
+
   String microphoneError(String? code) => switch (code) {
+    'mic-download-timeout' => _t('驱动下载超时。请检查网络或系统代理，Windows 可选择本地官方 ZIP。', 'Download timed out. Check the network or system proxy. Windows also accepts the official ZIP.'),
+    'mic-download-network' => _t('驱动下载失败，请检查被控端网络和系统代理。', 'Check the network and system proxy on the host, then retry.'),
+    'mic-download-proxy' => _t('无法通过系统代理下载，请检查代理设置或选择本地 ZIP。', 'Check the system proxy or select a local ZIP.'),
+    'mic-download-tls' => _t('无法建立安全连接，请检查系统时间和证书。', 'Secure connection failed. Check the system clock and certificates.'),
+    'mic-download-http' => _t('厂商下载地址暂不可用，请稍后重试。', 'The vendor download is unavailable. Try again later.'),
+    'mic-package-invalid' => _t('校验失败。请使用官方 VBCABLE_Driver_Pack46.zip 原文件。', 'Verification failed. Use the original VBCABLE_Driver_Pack46.zip.'),
+    'mic-local-file' => _t('无法读取文件，请选择本地 ZIP。', 'Cannot read this file. Choose a local ZIP.'),
+    'mic-extract-failed' => _t('无法解压驱动，请检查权限和磁盘空间。', 'Extraction failed. Check permissions and free disk space.'),
+    'mic-setup-failed' => _t('VB-CABLE 安装程序报错，请检查安装窗口后重新检测。', 'VB-CABLE Setup failed. Check the installer and scan again.'),
+    'mic-setup-cancelled' => _t('已取消安装，可重新尝试。', 'Installation cancelled. You can try again.'),
+    'mic-access-denied' => _t('Windows 拒绝安装，请检查管理员权限。', 'Windows denied installation. Check administrator access.'),
+    'mic-setup-busy' => _t('安装正在进行，请稍后重新检测。', 'Setup is in progress. Check again shortly.'),
+    'mic-setup-timeout' => _t('等待安装确认超时，请在被控端查看进度。', 'Setup timed out. Check the installer on the host.'),
+    'mic-unsupported-arch' => _t('此系统架构不支持该麦克风驱动。', 'This microphone driver does not support the system architecture.'),
+    'mic-cable-disabled' => _t('请在被控端声音设置中启用 CABLE Input 和 CABLE Output。', 'Enable CABLE Input and CABLE Output in Sound settings on the host.'),
+    'mic-cable-partial' => _t('VB-CABLE 设备不完整或已断开。请检查声音设置或修复安装。', 'VB-CABLE is incomplete or disconnected. Check Sound settings or repair the installation.'),
+    'mic-enumeration-failed' => _t('无法读取音频设备，请检查音频服务后重新检测。', 'Check the audio service and scan again.'),
     'no-virtual-device' => _t(
       '被控 Mac 需先安装 BlackHole 2ch 虚拟麦克风',
       'Install BlackHole 2ch on the remote Mac to receive this device’s microphone audio.',
@@ -1327,7 +1416,7 @@ class S {
     'virtual-device-install-cancelled' => _t('虚拟麦克风安装未完成，可以再次开启麦克风重试。', 'Virtual microphone setup was not completed. Turn the microphone on again to retry.'),
     'virtual-device-restart-required' => _t('被控 Mac 已安装虚拟麦克风。重启后请重新连接并开启麦克风。', 'The virtual microphone is installed. Restart the remote Mac, reconnect, then turn the microphone on.'),
     'windows-virtual-device-restart-required' => _t(
-      'Windows 尚未检测到 VB-CABLE。如果已完成安装，请重启后再试。',
+      'Windows 尚未检测到 VB-CABLE，请在安装完成后重启再检测。',
       'Windows has not detected VB-CABLE yet. If you completed setup, restart Windows and try again.',
     ),
     'microphone-permission-denied' => _t(
@@ -1364,11 +1453,23 @@ class S {
   String get cursorOnController => _t('主控端绘制', 'Draw on controller');
   String get cursorOnHost => _t('被控端显示', 'Show on host');
   String get cursorStyleSynced => _t('已同步被控端光标样式', 'Host cursor style synced');
-  String get remoteMouseHint =>
-      _t('有更好的兼容性，但鼠标显示受网络延迟影响。', 'More compatible, but affected by latency.');
+  String get remoteMouseHint => _t(
+    '锁定鼠标并发送相对位移，适合游戏与沉浸操作。',
+    'Locks cursor and sends relative motion for games.',
+  );
   String get localMouse => _t('使用主控端鼠标', 'Use local cursor');
-  String get localMouseHint =>
-      _t('有更好的跟手性，部分软件或游戏不兼容。', 'More responsive; some apps are incompatible.');
+  String get localMouseHint => _t(
+    '使用绝对坐标，本机鼠标自由进出窗口，适合日常办公。',
+    'Sends absolute position; cursor moves freely across windows.',
+  );
+  String get mouseLocked => _t('鼠标已锁定', 'Mouse locked');
+  String get mouseUnlocked => _t('鼠标已解锁', 'Mouse unlocked');
+  String get pressToRelease => _t('鼠标已锁定，按', 'Mouse locked ·');
+  String get releasePointer => _t('释放', 'to release');
+  String get clickOrPress => _t('点击画面或按', 'Click or press');
+  String get clickOrPressAfterUnlock => _t('已解锁，点击画面或按', 'Unlocked · Click or');
+  String get lockPointer => _t('锁定鼠标', 'to lock');
+  String get relockPointer => _t('锁定', 'to lock');
   String get enableViewMode => _t('启用观看模式', 'Enable view-only');
   String get showToolbar => _t('显示工具栏', 'Show toolbar');
   String get hideToolbar => _t('收起', 'Hide');
@@ -1578,6 +1679,13 @@ class S {
   String get vkMouseKeys => _t('鼠标', 'Mouse');
   String get screenTouch => _t('屏幕触控', 'Touch screen');
   String get mousePointer => _t('鼠标指针', 'Mouse pointer');
+  String get nativeMultiTouch => _t('原生多点触控', 'Native multi-touch');
+  String get nativeMultiTouchHint =>
+      _t('支持最多 10 个触点', 'Supports up to 10 touch points');
+  String get desktopNativeMultiTouchHint => _t(
+    '触屏操作直接传给远端（最多 10 点），不影响鼠标。',
+    'Pass touchscreen input directly (up to 10 points); mouse is unaffected.',
+  );
   String get picture => _t('画面', 'Picture');
   String get perfInfo => _t('显示性能信息', 'Show performance info');
   String get smooth => _t('流畅', 'Smooth');
@@ -1785,7 +1893,6 @@ class S {
   String get localDownloads => _t('本机已下载文件', 'Local downloads');
   String get switchScreen => _t('切换屏幕', 'Switch screen');
   String get toolbarExternal => _t('连接外接键盘或鼠标时隐藏', 'Hide with external keyboard or mouse');
-  String get mouseCaptureHint => _t('鼠标已锁定 · Ctrl+Alt+Enter 释放', 'Mouse locked · Ctrl+Alt+Enter to release');
   String get toolbarWhileMapping =>
       _t('显示虚拟键位时隐藏', 'Hide while virtual keys show');
   String get toolbarHidden => _t('隐藏', 'Hidden');
@@ -1793,8 +1900,12 @@ class S {
   String get advancedSession => _t('高级选项', 'Advanced options');
   String get controlsGuide => _t('操控指南', 'Controls guide');
   String get touchControlsHelp => _t(
-    '单指轻点是左键，按住可拖动。双指点击是右键，平移滚动，捏合缩放。',
-    'Tap to click or hold and drag. With two fingers, tap to right-click, swipe to scroll, or pinch to zoom.',
+    '单指轻点是左键，按住可拖动；放大后单指滑动平移画面，长按可拖动。双指点击是右键，平移滚动，捏合缩放。',
+    'Tap to click or drag directly; when zoomed in, drag with one finger to pan the picture or long-press and drag. With two fingers, tap to right-click, swipe to scroll, or pinch to zoom.',
+  );
+  String get nativeTouchControlsHelp => _t(
+    '开启后最多 10 根手指直接作为触屏输入传给远端 Windows 应用；需要单独缩放或平移远控画面时，可先切到「仅观看」或关闭此开关。',
+    'Sends up to 10 fingers directly as native touch input to remote Windows apps. Switch to View only or turn this off to zoom and pan the remote picture.',
   );
   String get pointerControlsHelp => _t(
     '单指滑动移光标，长按可拖动。双指点击是右键，平移滚动，捏合缩放。',
@@ -2050,6 +2161,8 @@ class S {
   String get annotateShortcut =>
       _t('观看模式下开启 / 关闭批注', 'Annotations on / off in view only');
   String get fullScreenShortcut => _t('进入 / 退出全屏', 'Enter / leave full screen');
+  String get togglePointerLockShortcut =>
+      _t('锁定 / 解锁被控端鼠标', 'Lock / unlock remote mouse');
   String get pressNewShortcut => _t('按下新的组合键…', 'Press the new keys…');
   String get shortcutNeedsModifier =>
       _t('需要包含至少一个修饰键', 'Include at least one modifier key');
@@ -2344,15 +2457,14 @@ class S {
   String get externalKeyboardSettings => _t('键盘设置', 'Keyboard settings');
   String get immersiveMouse => _t('沉浸式鼠标', 'Immersive mouse');
   String get immersiveMouseHint => _t(
-    '隐藏手机系统指针，将光标锁定在远控画面内并本地零延迟绘制。按 Ctrl + Alt + Enter 快速切换。',
-    'Hide the mobile system pointer, lock movement inside the remote screen with zero-latency local cursor. Press Ctrl + Alt + Enter to toggle.',
+    '隐藏系统指针并锁定外接鼠标。被控端显示指针时发送相对位移。可在此解锁或恢复锁定，也可按 Ctrl + Alt + Enter 切换。',
+    'Hide the system pointer and lock the mouse. Host cursor mode sends relative movement. Toggle the lock here or press Ctrl + Alt + Enter.',
   );
   String get immersiveMouseLocked => _t('已锁定到画面', 'Locked to screen');
+  String get immersiveMouseNotLocked => _t('未锁定', 'Not locked');
   String get immersiveMousePaused => _t('已暂停锁定', 'Lock paused');
-  String get immersiveMouseOnToast =>
-      _t('沉浸式鼠标已开启，Ctrl+Alt+Enter 切换', 'Immersive mouse on (Ctrl+Alt+Enter to toggle)');
-  String get immersiveMouseOffToast =>
-      _t('沉浸式鼠标已暂停，Ctrl+Alt+Enter 恢复', 'Immersive mouse paused (Ctrl+Alt+Enter to resume)');
+  String get immersiveMousePauseAction => _t('解锁鼠标', 'Unlock mouse');
+  String get immersiveMouseResumeAction => _t('恢复锁定鼠标', 'Resume mouse lock');
   String get mouseSensitivity => _t('指针灵敏度', 'Pointer sensitivity');
   String get showMicInQuickBar => _t('在操作区快捷栏显示麦克风', 'Show microphone in quick bar');
   String get showMicInQuickBarHint => _t(

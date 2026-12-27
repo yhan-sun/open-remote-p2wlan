@@ -23,6 +23,7 @@ import '../keyboard.dart';
 import '../logging/environment.dart' show denied;
 import '../mobile_input.dart';
 import '../mobile_orientation.dart';
+import '../native_touch.dart';
 import '../remote_keys.dart';
 import '../ui_refresh.dart';
 import '../virtual_keys.dart';
@@ -39,6 +40,7 @@ import '../ctl/session_control.dart';
 import 'session/assist_code_prompt.dart';
 import 'session/app_launcher.dart';
 import 'session/network_overlay.dart';
+import 'session/stats_contrast.dart';
 import 'session/remote_stats_tracker.dart';
 import 'session/session_hint.dart';
 import 'session/session_protocol.dart';
@@ -135,6 +137,7 @@ class PhoneSessionModel extends ChangeNotifier {
   set cursor(Offset position) => _cursorPosition.value = position;
 
   bool touchMode = false;
+  bool nativeTouch = false;
   bool drawCursorLocally = true;
   _CursorShape? _cursorShape;
   bool sound = true;
@@ -238,6 +241,8 @@ class PhoneSessionPage extends StatefulWidget {
 class _PhoneSessionPageState extends State<PhoneSessionPage>
     with WidgetsBindingObserver
     implements CtlScreen {
+  final _statsPicture = GlobalKey();
+
   // `open-remote ctl` (Android test builds serve it; see ctl_server_io.dart).
   @override
   ORRemoteViewer? get viewer => _viewer;
@@ -395,6 +400,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     if (_hasShownPicture && value != RemotePhase.streaming) _skipEntrance = true;
     if (value != RemotePhase.switching) _releasePicture();
     _phaseValue.value = value;
+    _syncKeepScreenAwake();
   }
 
   RetainedPicture? _held;
@@ -439,6 +445,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   bool? _controlGranted;
   SessionClipboard? _clipboard;
   bool _hostVirtualDisplay = false;
+  bool _hostNativeTouch = false;
   Set<String>? _hostSupports;
   final _statsValue = ValueNotifier(const RemoteStats());
   RemoteStats get _stats => _statsValue.value;
@@ -459,8 +466,10 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   late final _immersiveMouse = ImmersiveMouseController(
     settingEnabled: _mobileInput.immersiveMouse,
     forwardHardware: _m.forwardHardware,
+    hostMouseMode: !_m.touchMode && !_m.drawCursorLocally,
     onCaptureDesiredChanged: _applyPointerCapture,
   );
+  final _relativeMoveAccumulator = RelativeDeltaAccumulator();
   late final _mobileKeyPipeline = MobileKeyPipeline(
     keyboardSettings: _keyboardSettings,
     mobileSettings: _mobileInput,
@@ -469,13 +478,21 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   );
   bool _mouseSeenByPointer = false;
   int _capturedButtons = 0;
+  // Retain the last announcement across temporary releases for menus and
+  // backgrounding. Actual capture state belongs to _immersiveMouse.
+  bool _lastAnnouncedLock = false;
+  Timer? _mouseLockHintTimer;
   bool _bottomSheetOpen = false;
   bool _modalOpen = false;
   bool _appForeground = true;
   bool _lastForcesLocalCursor = false;
   bool _lastFullKeyboardActive = false;
   bool _lastIosHardwareKeyCapture = false;
+  bool _lastIosNativeTouchActive = false;
   bool _mobileInputSyncScheduled = false;
+  late final NativeTouchController _nativeTouch = NativeTouchController(
+    onSend: (payload) => _viewer?.input(payload),
+  );
   Rect _lastBaseRect = Rect.zero;
   Rect _lastStageViewport = Rect.zero;
   late bool _relayOnly = widget.remote?.relayOnly ?? false;
@@ -495,6 +512,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   bool _micOn = false;
   bool _micChanging = false;
   bool _micInstalling = false;
+  bool _micDownloading = false;
   Object? _micRequest;
   bool _inPip = false;
 
@@ -522,7 +540,9 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
           (_m.toolbarVisibility == 'mapping' && !_vkVisible));
 
   // Viewport pinch-zoom & pan state.
+  static const _zoomedThreshold = 1.02;
   double _zoom = 1.0;
+  bool get _isZoomed => _zoom > _zoomedThreshold;
   bool _showZoomIndicator = false;
   Timer? _zoomIndicatorTimer;
   Offset _pan = Offset.zero;
@@ -579,6 +599,23 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
               _viewer != null &&
               _videoSize != null));
   bool get _canControl => _controlAllowed && !_vkEditing && !_vkLibraryOpen;
+  bool get _hostSupportsNativeTouch => _hostNativeTouch;
+  bool get _nativeTouchEnabled =>
+      _m.touchMode && _m.nativeTouch && _hostSupportsNativeTouch;
+  bool get _nativeTouchActive =>
+      _nativeTouchEnabled &&
+      _canControl &&
+      !_inPip &&
+      !_sidePanel &&
+      !_bottomSheetOpen &&
+      !_modalOpen &&
+      !_assistPromptOpen &&
+      !_vkMenuOpen &&
+      !_keyboardFocus.hasFocus;
+  bool get _useRelativeHostMouse =>
+      !_m.touchMode &&
+      !_m.drawCursorLocally &&
+      _remoteWindows.activeMobileStream == null;
   bool get _usesLocalCursor =>
       _m._usesLocalCursor || _immersiveMouse.forcesLocalCursor;
   bool get _remoteIsMac => widget.remote?.platform == 'macos';
@@ -601,6 +638,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     unawaited(_refreshMobileInputs());
     _panel.addListener(_syncGamepad);
     if (_isMobileOS) unawaited(_gamepad.start());
+    _syncKeepScreenAwake();
     unawaited(_loadScreenRefreshRate());
     _displays.send = (command) {
       if (displayMutationKinds.contains(command['kind'])) {
@@ -621,30 +659,19 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
         if (!mounted) return;
         switch (call.method) {
           case 'pictureInPictureChanged':
-            setState(() => _inPip = call.arguments == true);
+            final inPip = call.arguments == true;
+            if (inPip) _releaseAllInput();
+            setState(() => _inPip = inPip);
             _streamStalls.check();
             _syncMobileInputState();
+            _syncKeepScreenAwake();
           case 'peripheralsChanged':
             if (call.arguments is Map) {
               _applyPeripheralsMap(call.arguments as Map<Object?, Object?>);
             }
           case 'pointerCaptureChanged':
-            final captured = call.arguments == true;
-            if (!captured && _capturedButtons != 0) {
-              for (final (bit, button) in const [
-                (1, 0),
-                (2, 1),
-                (4, 2),
-                (8, 3),
-                (16, 4),
-              ]) {
-                if ((_capturedButtons & bit) != 0) {
-                  _sendButton(button, down: false, source: 'captured');
-                }
-              }
-              _capturedButtons = 0;
-            }
-            _immersiveMouse.update(platformCaptured: captured);
+            _relativeMoveAccumulator.reset();
+            _onPointerCaptureChanged(call.arguments == true);
           case 'capturedPointer':
             _onCapturedPointer(call.arguments);
           case 'accessibilityKey':
@@ -653,6 +680,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       });
     }
     _keyboardFocus.addListener(() {
+      if (_keyboardFocus.hasFocus) _releaseAllInput();
       setState(() {});
       _syncMobileInputState();
     });
@@ -675,6 +703,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       _releaseAllInput();
       _keyboardFocus.unfocus();
       _sidePanel = false;
+      _syncMobileInputState();
     }
     if (!_live || !_preferencesReady || _orientationRestored) return;
     if (connection.generation != oldWidget.connection.generation) {
@@ -713,6 +742,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   void _restoreOptions(Map<String, dynamic> options) {
     if (options['landscape'] case final bool value) _m._landscape = value;
     if (options['touchMode'] case final bool value) _m.touchMode = value;
+    if (options['nativeTouch'] case final bool value) _m.nativeTouch = value;
     if (options['drawCursorLocally'] case final bool value) {
       _m.drawCursorLocally = value;
     }
@@ -759,6 +789,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     }
     _lastSound = _m.sound;
     _lastTouchMode = _m.touchMode;
+    _lastNativeTouch = _m.nativeTouch;
     _lastDrawCursorLocally = _m.drawCursorLocally;
     _lastVideoSettings = (_m.streamLimit, _m.bitrateMbps);
   }
@@ -770,6 +801,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       jsonEncode({
         'landscape': _m.landscape,
         'touchMode': _m.touchMode,
+        'nativeTouch': _m.nativeTouch,
         'drawCursorLocally': _m.drawCursorLocally,
         'sound': _m.sound,
         'microphoneInToolbar': _m.microphoneInToolbar,
@@ -808,6 +840,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   bool _lockPortraitOnExit = false;
   bool _lastSound = true;
   bool _lastTouchMode = false;
+  bool _lastNativeTouch = false;
   bool _lastDrawCursorLocally = true;
   late bool _lastViewOnly = widget.viewOnly || widget.remote?.mode == 'view';
   (Size?, int?) _lastVideoSettings = (null, null);
@@ -818,8 +851,12 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       _lastSound = _m.sound;
       _viewer?.setMuted(!_m.sound);
     }
-    if (_m.touchMode != _lastTouchMode || _m.viewOnly != _lastViewOnly) {
+    var cursorVisibilityChanged = false;
+    if (_m.touchMode != _lastTouchMode ||
+        _m.nativeTouch != _lastNativeTouch ||
+        _m.viewOnly != _lastViewOnly) {
       _lastTouchMode = _m.touchMode;
+      _lastNativeTouch = _m.nativeTouch;
       _lastViewOnly = _m.viewOnly;
       _releaseAllInput();
       if (_m.viewOnly) {
@@ -828,11 +865,12 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       if (_m.viewOnly && (_micOn || _micChanging)) {
         unawaited(_setMicrophone(false));
       }
-      _syncCursorVisibility();
+      cursorVisibilityChanged = true;
     }
     if (_m.drawCursorLocally != _lastDrawCursorLocally) {
       _lastDrawCursorLocally = _m.drawCursorLocally;
-      _syncCursorVisibility();
+      _releaseAllInput();
+      cursorVisibilityChanged = true;
     }
     final videoSettings = (_m.streamLimit, _m.bitrateMbps);
     if (videoSettings != _lastVideoSettings) {
@@ -842,6 +880,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       _applyVideoQuality();
     }
     _syncMobileInputState();
+    if (cursorVisibilityChanged) _syncCursorVisibility();
     setState(() {});
   }
 
@@ -851,6 +890,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   }
 
   void _onImmersiveMouseChanged() {
+    if (!_immersiveMouse.canToggle && !_inPip) _lastAnnouncedLock = false;
     final forces = _immersiveMouse.forcesLocalCursor;
     if (forces != _lastForcesLocalCursor) {
       _lastForcesLocalCursor = forces;
@@ -873,6 +913,36 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     if (!hadPeripherals) _hintDismissed = false;
     if (mounted) setState(() {});
     _syncMobileInputState();
+    if (raw['pointerCaptured'] case final bool captured) {
+      if (!captured) _relativeMoveAccumulator.reset();
+      _onPointerCaptureChanged(captured);
+    }
+  }
+
+  void _onPointerCaptureChanged(bool captured) {
+    if (!captured) {
+      _releaseCapturedButtons();
+    } else if (!_mouseSeenByPointer) {
+      _mouseSeenByPointer = true;
+      _syncMobileInputState();
+    }
+    final wasCaptured = _immersiveMouse.platformCaptured;
+    _immersiveMouse.update(platformCaptured: captured);
+    // Ignore temporary releases for panels/backgrounding and the initial
+    // "not captured" snapshot while awaiting the OS's reply.
+    if (_immersiveMouse.shouldCapture && (captured || wasCaptured)) {
+      _showMouseLockHint(captured);
+    }
+  }
+
+  void _showMouseLockHint(bool locked) {
+    if (_lastAnnouncedLock == locked) return;
+    _lastAnnouncedLock = locked;
+    _mouseLockHintTimer?.cancel();
+    _mouseLockHintTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _mouseLockHintTimer = null);
+    });
+    setState(() {});
   }
 
   void _syncMobileInputState() {
@@ -885,6 +955,8 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
         _sidePanel ||
         _bottomSheetOpen ||
         _modalOpen ||
+        _assistPromptOpen ||
+        _vkMenuOpen ||
         _vkEditing ||
         _vkLibraryOpen ||
         _keyboardFocus.hasFocus;
@@ -893,6 +965,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     _immersiveMouse.update(
       settingEnabled: _mobileInput.immersiveMouse,
       forwardHardware: _m.forwardHardware,
+      hostMouseMode: !_m.touchMode && !_m.drawCursorLocally,
       mouseConnected: _peripherals.value.hasMouse || _mouseSeenByPointer,
       sessionControllable: controllable,
       appForeground: _appForeground,
@@ -924,6 +997,18 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       _lastIosHardwareKeyCapture = wantIosKeys;
       _setIosHardwareKeyCapture(wantIosKeys);
     }
+
+    if (!_nativeTouchActive && _nativeTouch.hasActive) {
+      _nativeTouch.cancelAll();
+    }
+    final wantIosNativeTouch =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        _nativeTouchActive &&
+        _appForeground;
+    if (wantIosNativeTouch != _lastIosNativeTouchActive) {
+      _lastIosNativeTouchActive = wantIosNativeTouch;
+      _setIosNativeTouchActive(wantIosNativeTouch);
+    }
   }
 
   /// The remote pad follows the phone's only while this session controls the
@@ -949,7 +1034,11 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       if (mounted) _syncMobileInputState();
     });
   }
+
   void _applyPointerCapture(bool want) {
+    _mouseLockHintTimer?.cancel();
+    _relativeMoveAccumulator.reset();
+    if (!want) _releaseCapturedButtons();
     if (!_isMobileOS) return;
     unawaited(
       _sessionWindow
@@ -972,6 +1061,15 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     unawaited(
       _sessionWindow
           .invokeMethod<void>('setHardwareKeyboardCapture', enabled)
+          .catchError((_) {}),
+    );
+  }
+
+  void _setIosNativeTouchActive(bool enabled) {
+    if (!_isMobileOS || defaultTargetPlatform != TargetPlatform.iOS) return;
+    unawaited(
+      _sessionWindow
+          .invokeMethod<void>('setNativeTouchActive', enabled)
           .catchError((_) {}),
     );
   }
@@ -1025,6 +1123,21 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   }
 
   bool? _immersive;
+  bool _keepScreenAwake = false;
+
+  void _syncKeepScreenAwake({bool forceOff = false}) {
+    if (!_isMobileOS) return;
+    final want = !forceOff &&
+        _appForeground &&
+        !_inPip &&
+        _phase != RemotePhase.ended &&
+        _phase != RemotePhase.failed;
+    if (_keepScreenAwake == want) return;
+    _keepScreenAwake = want;
+    unawaited(
+      _sessionWindow.invokeMethod<void>('keepSessionAwake', want).catchError((_) {}),
+    );
+  }
 
   Future<void> _setStatusBar({required bool hidden}) async {
     if (!_isMobileOS) return;
@@ -1062,6 +1175,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     _streamStalls.check();
     _appForeground = state == AppLifecycleState.resumed;
     _syncMobileInputState();
+    _syncKeepScreenAwake();
     if (state != AppLifecycleState.resumed) {
       _releaseAllInput();
       if (state == AppLifecycleState.paused && (_micOn || _micChanging)) {
@@ -1095,11 +1209,13 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     _applyPointerCapture(false);
     _setFullKeyboardNative(false);
     _setIosHardwareKeyCapture(false);
+    _setIosNativeTouchActive(false);
     _immersiveMouse.releaseAll();
     _panel.removeListener(_syncGamepad);
     _gamepad.dispose();
     _restoreOrientation();
     _setImmersive(false);
+    _syncKeepScreenAwake(forceOff: true);
     unawaited(_setStatusBar(hidden: false));
     _awdlNotice.close();
     _dismissHint?.call();
@@ -1115,6 +1231,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     _streamStalls.dispose();
     if (_isMobileOS) _sessionWindow.setMethodCallHandler(null);
     _releaseAllInput();
+    _nativeTouch.dispose();
     _releaseRefreshRate();
     UiRefresh.instance.leaveSession();
     unawaited(_events?.cancel());

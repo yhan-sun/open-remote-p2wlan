@@ -49,7 +49,25 @@ class MainActivity : FlutterActivity() {
     // mode: the first edge swipe only reveals the bars, so a stray swipe while
     // controlling the computer does not leave the app.
     private var sessionImmersive = false
-    private var keepScreenOnBeforeDisplay: Boolean? = null
+    private val awakeReasons = mutableSetOf<String>()
+    private var keepScreenOnBeforeAwake: Boolean? = null
+
+    private fun setAwakeReason(reason: String, keep: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (keep) {
+            if (awakeReasons.isEmpty()) {
+                keepScreenOnBeforeAwake = window.attributes.flags and flag != 0
+                window.addFlags(flag)
+            }
+            awakeReasons.add(reason)
+        } else {
+            awakeReasons.remove(reason)
+            if (awakeReasons.isEmpty()) {
+                if (keepScreenOnBeforeAwake == false) window.clearFlags(flag)
+                keepScreenOnBeforeAwake = null
+            }
+        }
+    }
     private lateinit var sessionChannel: MethodChannel
     private lateinit var downloads: Downloads
     private var importResult: MethodChannel.Result? = null
@@ -153,14 +171,11 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "keepSecondDisplayAwake" -> {
-                    val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                    if (call.arguments == true && keepScreenOnBeforeDisplay == null) {
-                        keepScreenOnBeforeDisplay = window.attributes.flags and flag != 0
-                        window.addFlags(flag)
-                    } else if (call.arguments != true) {
-                        if (keepScreenOnBeforeDisplay == false) window.clearFlags(flag)
-                        keepScreenOnBeforeDisplay = null
-                    }
+                    setAwakeReason("secondDisplay", call.arguments == true)
+                    result.success(null)
+                }
+                "keepSessionAwake" -> {
+                    setAwakeReason("session", call.arguments == true)
                     result.success(null)
                 }
                 "hideStatusBar" -> {
@@ -499,6 +514,7 @@ class MainActivity : FlutterActivity() {
             "mouse" to mice.firstOrNull()?.get("name"),
             "keyboards" to keyboards,
             "mice" to mice,
+            "pointerCaptured" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && capturedPointerView?.hasPointerCapture() == true),
             "accessibilityEnabled" to OpenRemoteKeyboardAccessibilityService.isEnabled(this),
             "network" to when {
                 network?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
@@ -549,14 +565,22 @@ class MainActivity : FlutterActivity() {
                 capturedPointerView = target
                 target.setOnCapturedPointerListener { _, event -> handleCapturedPointerEvent(event) }
             }
-            if (enabled && sessionResumed) {
+            if (enabled && sessionResumed && hasWindowFocus()) {
                 target.isFocusable = true
                 target.isFocusableInTouchMode = true
                 target.requestFocus()
-                target.requestPointerCapture()
+                if (target.hasPointerCapture()) {
+                    if (::sessionChannel.isInitialized) {
+                        sessionChannel.invokeMethod("pointerCaptureChanged", true)
+                    }
+                } else {
+                    target.requestPointerCapture()
+                }
             } else {
                 if (target.hasPointerCapture()) {
                     target.releasePointerCapture()
+                } else if (::sessionChannel.isInitialized) {
+                    sessionChannel.invokeMethod("pointerCaptureChanged", false)
                 }
                 lastCapturedButtons = 0
             }
@@ -569,9 +593,17 @@ class MainActivity : FlutterActivity() {
         var mask = androidButtonStateMask(event.buttonState)
         when (event.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
-                if (event.x != 0f || event.y != 0f) {
-                    payload["dx"] = event.x.toDouble()
-                    payload["dy"] = event.y.toDouble()
+                var dx = 0.0
+                var dy = 0.0
+                for (i in 0 until event.historySize) {
+                    dx += event.getHistoricalX(i).toDouble()
+                    dy += event.getHistoricalY(i).toDouble()
+                }
+                dx += event.x.toDouble()
+                dy += event.y.toDouble()
+                if (dx != 0.0 || dy != 0.0) {
+                    payload["dx"] = dx
+                    payload["dy"] = dy
                 }
             }
             MotionEvent.ACTION_SCROLL -> {
@@ -721,7 +753,14 @@ class MainActivity : FlutterActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && (sessionHidesStatusBar || sessionImmersive)) updateStatusBar()
-        if (hasFocus && wantPointerCapture && sessionResumed) {
+        if (!hasFocus) {
+            lastCapturedButtons = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                capturedPointerView?.hasPointerCapture() == true
+            ) {
+                capturedPointerView?.releasePointerCapture()
+            }
+        } else if (wantPointerCapture && sessionResumed) {
             applyPointerCaptureToView(true)
         }
     }

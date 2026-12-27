@@ -277,7 +277,9 @@ final class KeyboardHookChannel: NSObject {
     if type.rawValue == CapsLockEvent.type {
       if down { beginCapsGuard() } else if capsGuardDeadline > 0 { enforceLocalCapsGuard() }
     }
-    channel.invokeMethod("event", arguments: ["kind": "key", "code": name, "down": down, "repeat": repeating])
+    channel.invokeMethod("event", arguments: [
+      "kind": "key", "code": name, "down": down, "repeat": repeating, "mods": mods,
+    ])
     return true
   }
 
