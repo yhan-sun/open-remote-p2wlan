@@ -78,6 +78,7 @@ type command struct {
 	Device    Device                    `json:"device"`
 	Peers     []Device                  `json:"peers"`
 	Seed      string                    `json:"seed"`
+	Cert      []byte                    `json:"certificate"`
 	Host      bool                      `json:"host"`
 	Visible   bool                      `json:"visible"`
 	Address   string                    `json:"address"`
@@ -128,30 +129,18 @@ type node struct {
 func token() string          { b := make([]byte, 30); rand.Read(b); return "lan:" + hex.EncodeToString(b) }
 func (n *node) emit(e event) { n.outMu.Lock(); defer n.outMu.Unlock(); n.send(e) }
 func newNode(ctx context.Context, cmd command, send func(event)) (*node, error) {
-	if cmd.Seed == "" && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && cmd.Device.valid() {
+	if cmd.Seed == "" && len(cmd.Cert) == 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && cmd.Device.valid() {
 		saved, err := fileSeed(cmd.Device.ID)
 		if err != nil {
 			return nil, err
 		}
 		cmd.Seed = saved
 	}
-	seed, e := hex.DecodeString(cmd.Seed)
-	if e != nil || len(seed) != ed25519.SeedSize || !cmd.Device.valid() {
+	if !cmd.Device.valid() {
 		return nil, errDenied
-	}
-	key := ed25519.NewKeyFromSeed(seed)
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "OpenRemote"},
-		NotBefore: time.Now().Add(-24 * time.Hour), NotAfter: time.Now().AddDate(10, 0, 0),
-		KeyUsage: x509.KeyUsageDigitalSignature,
-	}
-	der, e := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
-	if e != nil {
-		return nil, e
 	}
 	n := &node{
 		self: cmd.Device, ctx: ctx, visible: cmd.Visible, hostToken: token(), send: send,
-		cert:     tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
 		address:  make(map[string]string),
 		seenAt:   make(map[string]time.Time),
 		peers:    make(map[string]identity),
@@ -171,7 +160,31 @@ func newNode(ctx context.Context, cmd command, send func(event)) (*node, error) 
 		automatic: make(map[string]bool),
 		terminals: make(map[string]chan *worker),
 	}
-	n.self.Pin = hex.EncodeToString(key.Public().(ed25519.PublicKey))
+	if len(cmd.Cert) != 0 {
+		if cmd.Seed != "" || cmd.Device.Platform != "macos" {
+			return nil, errDenied
+		}
+		if err := n.useServiceCertificate(cmd.Cert); err != nil {
+			return nil, err
+		}
+	} else {
+		seed, e := hex.DecodeString(cmd.Seed)
+		if e != nil || len(seed) != ed25519.SeedSize {
+			return nil, errDenied
+		}
+		key := ed25519.NewKeyFromSeed(seed)
+		template := &x509.Certificate{
+			SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "OpenRemote"},
+			NotBefore: time.Now().Add(-24 * time.Hour), NotAfter: time.Now().AddDate(10, 0, 0),
+			KeyUsage: x509.KeyUsageDigitalSignature,
+		}
+		der, e := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+		if e != nil {
+			return nil, e
+		}
+		n.cert = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+		n.self.Pin = hex.EncodeToString(key.Public().(ed25519.PublicKey))
+	}
 	n.allowed = n.linkAllowed
 	for _, role := range []string{"host", "files", "terminal"} {
 		n.workers[role] = make(chan *worker)
@@ -674,14 +687,13 @@ func run(parent context.Context, in io.Reader, out io.Writer, allowHost bool) er
 	if err != nil {
 		return err
 	}
-	local, err := net.Listen("tcp4", "127.0.0.1:0")
+	local, origin, err := startLocalBridge(ctx, http.HandlerFunc(n.bridge), func(next string) {
+		n.emit(event{"kind": "origin", "origin": next})
+	})
 	if err != nil {
 		return err
 	}
-	defer local.Close()
-	svc := &http.Server{Handler: http.HandlerFunc(n.bridge), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
-	defer svc.Close()
-	go svc.Serve(local)
+	defer local.close()
 	port := 0
 	fixedPort, err := configuredLANPort()
 	if err != nil {
@@ -720,15 +732,14 @@ func run(parent context.Context, in io.Reader, out io.Writer, allowHost bool) er
 		}()
 	}
 	defer n.close()
-	go func() { <-ctx.Done(); n.close() }()
-	origin := "http://" + local.Addr().String()
+	go func() { <-ctx.Done(); local.close(); n.close() }()
 	bindings := map[string]string{}
 	for _, d := range init.Peers {
 		if p, ok := n.peer(d.ID); ok {
 			bindings[d.ID] = p.token
 		}
 	}
-	n.emit(event{"kind": "ready", "port": port, "origin": origin, "token": n.hostToken, "bindings": bindings})
+	n.emit(event{"kind": "ready", "localPin": n.self.Pin, "port": port, "origin": origin, "token": n.hostToken, "bindings": bindings})
 	if allowHost && runtime.GOOS == "windows" {
 		go n.browseLocal(slots)
 	}
@@ -743,6 +754,8 @@ func run(parent context.Context, in io.Reader, out io.Writer, allowHost bool) er
 		switch cmd.Kind {
 		case "stop":
 			return nil
+		case "resume":
+			go local.ensureAlive()
 		case "occupancy":
 			n.reportUsage(cmd.Operation)
 		case "visible":

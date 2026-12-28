@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'color_diagnostics.dart';
 import 'remote_models.dart';
 import 'session_multiscreen.dart';
 import 'session_security.dart';
@@ -147,6 +148,8 @@ class WindowStreamStats {
       maxBitrate: shared.maxBitrate,
       formatReady: shared.formatReady,
       extendedSizes: shared.extendedSizes,
+      streamModes: shared.streamModes,
+      streamBlocks: shared.streamBlocks,
       pending: shared.pending,
       modes: shared.modes,
       mode: shared.mode,
@@ -156,6 +159,8 @@ class WindowStreamStats {
       codecEncoders: shared.codecEncoders,
       codecPending: shared.codecPending,
       sdrColor: shared.sdrColor,
+      hostColorDiagnostics: shared.hostColorDiagnostics,
+      viewerColorDiagnostics: shared.viewerColorDiagnostics,
       fps: (outputFps != null && outputFps! > 0) ? outputFps : (fps ?? shared.fps),
       kbps: kbps ?? shared.kbps,
       size: size ?? shared.size,
@@ -259,11 +264,14 @@ Map<String, Object?> remoteStatsToJson(RemoteStats st) => {
   'maxBitrate': st.maxBitrate,
   'formatReady': st.formatReady,
   'extendedSizes': st.extendedSizes,
+  if (st.streamModes != null) 'streamModes': writeStreamModes(st.streamModes),
+  if (st.streamBlocks.isNotEmpty) 'streamBlocks': writeStreamBlocks(st.streamBlocks),
   'pending': st.pending,
   'mode': ?st.mode,
   'encoder': ?st.encoder,
   'capture': ?st.capture,
   'decoder': ?st.decoder,
+  'displayMode': ?st.displayMode?.name,
   'codec': ?st.codec,
   'codecPreference': st.codecPreference,
   'codecOptions': st.codecOptions,
@@ -271,6 +279,10 @@ Map<String, Object?> remoteStatsToJson(RemoteStats st) => {
   if (st.codecEncoders.isNotEmpty) 'codecEncoders': st.codecEncoders,
   'codecPending': st.codecPending,
   'sdrColor': st.sdrColor,
+  if (st.hostColorDiagnostics != null)
+    'hostColorDiagnostics': st.hostColorDiagnostics!.toJson(),
+  if (st.viewerColorDiagnostics != null)
+    'viewerColorDiagnostics': st.viewerColorDiagnostics!.toJson(),
   'captureMs': ?st.captureMs,
   'captureSource': ?st.captureSource,
   'encodeMs': ?st.encodeMs,
@@ -284,6 +296,8 @@ Map<String, Object?> remoteStatsToJson(RemoteStats st) => {
   'frameLatencyErrorMs': ?st.frameLatencyErrorMs,
   'frameLatencySource': ?st.frameLatencySource,
   'frameLatencyEndpoint': ?st.frameLatencyEndpoint,
+  'displayHz': ?st.displayHz,
+  'liveDisplayHz': ?st.liveDisplayHz,
 };
 
 RemoteStats remoteStatsFromJson(Object? raw) {
@@ -320,11 +334,18 @@ RemoteStats remoteStatsFromJson(Object? raw) {
     maxBitrate: (raw['maxBitrate'] as num?)?.toInt() ?? defaultSessionBitrate,
     formatReady: raw['formatReady'] == true,
     extendedSizes: raw['extendedSizes'] == true,
+    streamModes: readStreamModes(raw['streamModes']),
+    streamBlocks: readStreamBlocks(raw['streamBlocks']),
     pending: raw['pending'] == true,
     mode: raw['mode'] as String?,
     encoder: raw['encoder'] as String?,
     capture: raw['capture'] as String?,
     decoder: raw['decoder'] as String?,
+    displayMode: switch (raw['displayMode']) {
+      'native' => DisplayRenderMode.native,
+      'compatibilityFallback' => DisplayRenderMode.compatibilityFallback,
+      _ => null,
+    },
     codec: raw['codec'] as String?,
     codecPreference: raw['codecPreference'] as String? ?? 'auto',
     codecOptions: Map.unmodifiable(codecOptions),
@@ -338,6 +359,8 @@ RemoteStats remoteStatsFromJson(Object? raw) {
     },
     codecPending: raw['codecPending'] == true,
     sdrColor: raw['sdrColor'] as String? ?? 'normal',
+    hostColorDiagnostics: ColorDiagnostics.fromJson(raw['hostColorDiagnostics']),
+    viewerColorDiagnostics: ColorDiagnostics.fromJson(raw['viewerColorDiagnostics']),
     captureMs: (raw['captureMs'] as num?)?.toDouble(),
     captureSource: raw['captureSource'] as String?,
     encodeMs: (raw['encodeMs'] as num?)?.toDouble(),
@@ -351,6 +374,8 @@ RemoteStats remoteStatsFromJson(Object? raw) {
     frameLatencyErrorMs: (raw['frameLatencyErrorMs'] as num?)?.toDouble(),
     frameLatencySource: raw['frameLatencySource'] as String?,
     frameLatencyEndpoint: raw['frameLatencyEndpoint'] as String?,
+    displayHz: (raw['displayHz'] as num?)?.toDouble(),
+    liveDisplayHz: (raw['liveDisplayHz'] as num?)?.toDouble(),
   );
 }
 
@@ -643,6 +668,7 @@ class SessionSharedState {
     this.preferredStreamLimit,
     this.preferredFps,
     this.smooth = true,
+    this.softwareDecode = false,
     this.remoteWindowsAvailable = false,
     this.openWindowCount = 0,
     this.canOpenFiles = false,
@@ -712,6 +738,7 @@ class SessionSharedState {
   final Size? preferredStreamLimit;
   final int? preferredFps;
   final bool smooth;
+  final bool softwareDecode;
   final bool remoteWindowsAvailable;
   final int openWindowCount;
   final bool canOpenFiles;
@@ -781,6 +808,7 @@ class SessionSharedState {
     int? preferredFps,
     bool clearPreferredFps = false,
     bool? smooth,
+    bool? softwareDecode,
     bool? remoteWindowsAvailable,
     int? openWindowCount,
     bool? canOpenFiles,
@@ -838,6 +866,7 @@ class SessionSharedState {
         : (preferredStreamLimit ?? this.preferredStreamLimit),
     preferredFps: clearPreferredFps ? null : (preferredFps ?? this.preferredFps),
     smooth: smooth ?? this.smooth,
+    softwareDecode: softwareDecode ?? this.softwareDecode,
     remoteWindowsAvailable: remoteWindowsAvailable ?? this.remoteWindowsAvailable,
     openWindowCount: openWindowCount ?? this.openWindowCount,
     canOpenFiles: canOpenFiles ?? this.canOpenFiles,
@@ -896,6 +925,7 @@ class SessionSharedState {
     if (preferredStreamLimit != null) 'preferredStreamLimitH': preferredStreamLimit!.height,
     'preferredFps': ?preferredFps,
     'smooth': smooth,
+    'softwareDecode': softwareDecode,
     'remoteWindowsAvailable': remoteWindowsAvailable,
     'openWindowCount': openWindowCount,
     'canOpenFiles': canOpenFiles,
@@ -984,6 +1014,7 @@ class SessionSharedState {
           limW != null && limH != null && limW > 0 && limH > 0 ? Size(limW, limH) : null,
       preferredFps: (raw['preferredFps'] as num?)?.toInt(),
       smooth: raw['smooth'] != false,
+      softwareDecode: raw['softwareDecode'] == true,
       remoteWindowsAvailable: raw['remoteWindowsAvailable'] == true,
       openWindowCount: (raw['openWindowCount'] as num?)?.toInt() ?? 0,
       canOpenFiles: raw['canOpenFiles'] == true,
@@ -1044,9 +1075,23 @@ class SessionSharedState {
       other.preferredStreamLimit == preferredStreamLimit &&
       other.preferredFps == preferredFps &&
       other.smooth == smooth &&
+      other.softwareDecode == softwareDecode &&
       other.remoteWindowsAvailable == remoteWindowsAvailable &&
       other.openWindowCount == openWindowCount &&
       other.canOpenFiles == canOpenFiles &&
+      other.sharedStats.formatReady == sharedStats.formatReady &&
+      other.sharedStats.extendedSizes == sharedStats.extendedSizes &&
+      other.sharedStats.pending == sharedStats.pending &&
+      other.sharedStats.bitrate == sharedStats.bitrate &&
+      other.sharedStats.maxBitrate == sharedStats.maxBitrate &&
+      other.sharedStats.codec == sharedStats.codec &&
+      other.sharedStats.codecPreference == sharedStats.codecPreference &&
+      other.sharedStats.codecPending == sharedStats.codecPending &&
+      other.sharedStats.sdrColor == sharedStats.sdrColor &&
+      mapEquals(other.sharedStats.codecOptions, sharedStats.codecOptions) &&
+      setEquals(other.sharedStats.softwareCodecs, sharedStats.softwareCodecs) &&
+      other.sharedStats.hostColorDiagnostics == sharedStats.hostColorDiagnostics &&
+      other.sharedStats.viewerColorDiagnostics == sharedStats.viewerColorDiagnostics &&
       other.since == since;
 
   @override
@@ -1100,9 +1145,25 @@ class SessionSharedState {
     preferredStreamLimit,
     preferredFps,
     smooth,
+    softwareDecode,
     remoteWindowsAvailable,
     openWindowCount,
     canOpenFiles,
+    sharedStats.formatReady,
+    sharedStats.extendedSizes,
+    sharedStats.pending,
+    sharedStats.bitrate,
+    sharedStats.maxBitrate,
+    sharedStats.codec,
+    sharedStats.codecPreference,
+    sharedStats.codecPending,
+    sharedStats.sdrColor,
+    Object.hashAllUnordered(
+      sharedStats.codecOptions.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+    Object.hashAllUnordered(sharedStats.softwareCodecs),
+    sharedStats.hostColorDiagnostics,
+    sharedStats.viewerColorDiagnostics,
     since,
   ]);
 }
@@ -1347,6 +1408,9 @@ class SessionCommand {
 
   factory SessionCommand.setSmooth(bool on) =>
       SessionCommand('cmd.quality.smooth', {'on': on});
+
+  factory SessionCommand.setSoftwareDecode(bool on) =>
+      SessionCommand('cmd.quality.softwareDecode', {'on': on});
 
   factory SessionCommand.selectDisplay(String displayId) =>
       SessionCommand('cmd.display.select', {'displayId': displayId});

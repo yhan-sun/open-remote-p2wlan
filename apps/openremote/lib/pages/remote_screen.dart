@@ -25,6 +25,9 @@ import '../logging/session_data.dart' show codecSettings;
 import '../strings.dart';
 import '../native_touch.dart';
 import 'session/actual_size_scrollbars.dart';
+import 'session/color_diagnostics.dart';
+import 'session/color_support_dialog.dart';
+import 'session/network_overlay.dart';
 import 'session/pointer_lock_session.dart';
 import 'session/remote_models.dart';
 import 'session/remote_stats_tracker.dart';
@@ -35,6 +38,7 @@ import 'session/assist_code_prompt.dart';
 import 'session/session_security.dart';
 import 'session/session_displays.dart';
 import 'session/session_multiscreen.dart';
+import 'session/main_video_path.dart';
 import 'session/session_windows.dart';
 import 'session/session_clipboard.dart';
 import 'session/session_unlock.dart';
@@ -195,12 +199,15 @@ class RemoteScreenState extends State<RemoteScreen>
           ? 'view'
           : widget.target.mode;
   final _awdlNotice = AWDLNotice(viewer: true);
+  final _systemAudioNotice = SystemAudioNotice();
   ORRemoteViewer? _viewer;
   StreamSubscription<Map<String, Object?>>? _events;
   Size? _video;
   bool _showHDR = false;
   bool _nativeVideoUnavailable = false;
   bool _colorChange = false;
+  String? _colorChangeCodec;
+  String? _lastRequestedCodec;
   bool _restoreBitratePending = false;
   StreamFormat? _requestedStreamFormat;
   String? _preferredFormatId;
@@ -245,7 +252,6 @@ class RemoteScreenState extends State<RemoteScreen>
   Timer? _retry;
   RetainedPicture? _held;
   final _recovery = ReconnectWindow();
-  String? get recoveryDetail => _recovery.detail;
 
   /// This connection has shown a picture. Cleared by [reconnect].
   bool get connectedOnce => _connectedOnce;
@@ -270,12 +276,13 @@ class RemoteScreenState extends State<RemoteScreen>
   Timer? _bitrateRetry;
   final _startupCodec = StartupVideoCodec();
   final _decodeNotice = DecodeNotice();
+  final _nativeDisplayNotice = NativeDisplayNotice();
   late final _statsTracker = RemoteStatsTracker(
     update: (transform) {
       if (mounted) _stat(transform);
     },
   );
-  ({String id, int? requested})? _bitrateChange;
+  ({String id, SessionBitrateRequest request})? _bitrateChange;
   int _bitrateRetries = 0;
   int? _confirmedBitrate;
 
@@ -355,8 +362,11 @@ class RemoteScreenState extends State<RemoteScreen>
   // The kept picture answers for itself until the new viewer has a frame.
   MultiScreenLayout? get _screens => _held == null ? widget.multiScreen?.merged : _held!.screens;
   MultiScreenTile? get _tile => _held == null ? widget.multiScreen?.mainTile : _held!.tile;
-  bool _nativeVideoOf(ORRemoteViewer viewer) =>
-      _held?.nativeVideo ?? (viewer.nativeVideo && !_nativeVideoUnavailable);
+  MainVideoPath _mainVideoPath(ORRemoteViewer viewer) => MainVideoPath.select(
+    platform: defaultTargetPlatform,
+    nativeVideo: _held?.nativeVideo ?? (viewer.nativeVideo && !_nativeVideoUnavailable),
+    hdr: _held?.hdr ?? _showHDR,
+  );
 
   bool _usesMacNativeVideo(ORRemoteViewer? viewer) {
     if (defaultTargetPlatform != TargetPlatform.macOS || viewer == null) {
@@ -364,8 +374,7 @@ class RemoteScreenState extends State<RemoteScreen>
     }
     if (_video == null && _held == null) return false;
     if (_screens != null || _tile != null) return false;
-    final native = _nativeVideoOf(viewer);
-    return (_held?.hdr ?? _showHDR) || native;
+    return _mainVideoPath(viewer) == MainVideoPath.macMetal;
   }
 
   void _syncNativeBlur(BuildContext context, bool active) {
@@ -485,7 +494,10 @@ class RemoteScreenState extends State<RemoteScreen>
       oldWidget.displays?.removeListener(_onDisplaysChanged);
       widget.displays?.addListener(_onDisplaysChanged);
     }
-    if (oldWidget.muted != widget.muted) _viewer?.setMuted(widget.muted);
+    if (oldWidget.muted != widget.muted) {
+      _viewer?.setMuted(widget.muted);
+      if (!widget.muted) _systemAudioNotice.unmuted(context);
+    }
     if (oldWidget.smooth != widget.smooth) {
       unawaited(_viewer?.setSmooth(widget.smooth));
     }
@@ -650,12 +662,14 @@ class RemoteScreenState extends State<RemoteScreen>
   }
 
   Future<void> _start() async {
+    _systemAudioNotice.reset();
     widget.streamStalls?.beginConnection();
     _control = false;
     _setHostNativeTouch(false);
     _bitrateRetry?.cancel();
     _startupCodec.cancel();
     _decodeNotice.dismiss();
+    _nativeDisplayNotice.dismiss();
     _bitrateChange = null;
     _confirmedBitrate = null;
     _restoreBitratePending = false;
@@ -673,7 +687,7 @@ class RemoteScreenState extends State<RemoteScreen>
         if (mounted) _restorePreferredQuality();
       }));
       final viewer = await ORRemoteViewer.start(
-        server: t.server,
+        server: t.currentServer,
         token: t.token,
         source: t.source,
         target: t.target,
@@ -701,7 +715,9 @@ class RemoteScreenState extends State<RemoteScreen>
         ..setSyncEnabled(true);
       if (widget.muted) viewer.setMuted(true);
       unawaited(viewer.setSmooth(widget.smooth));
-      _events = viewer.events.listen(_onEvent);
+      _events = viewer.events.listen((event) {
+        if (_viewer == viewer) _onEvent(event);
+      });
       _updateHook();
     } on PlatformException catch (e) {
       if (!mounted) return;
@@ -758,8 +774,21 @@ class RemoteScreenState extends State<RemoteScreen>
       saved: widget.preferredLimit,
       screen: widget.displays?.desktopSize(stats),
       extendedSizes: stats.extendedSizes,
+      modes: stats.streamModes,
       fps: streamDisplayFrameRate(fps, refresh),
     );
+    if (format.fixedSize && experimentalStreamSize(format.limit)) {
+      if (_startupCodec.take(stats) case final String codec) {
+        _startupCodec.sent(_requestVideoCodec(codec));
+        return;
+      }
+      if (_restoreBitratePending && widget.preferredBitrate != null) {
+        _restoreBitratePending = false;
+        final bitrate = widget.preferredBitrate!;
+        setBitrate(bitrate == 0 ? null : bitrate);
+        return;
+      }
+    }
     if (stats.formatReady && format != _requestedStreamFormat) {
       final first = _requestedStreamFormat == null;
       _requestedStreamFormat = format;
@@ -806,7 +835,7 @@ class RemoteScreenState extends State<RemoteScreen>
         S.of(context),
       );
 
-  /// Caps the bitrate. Null restores the default automatic ceiling.
+  /// A null selection restores adaptive bitrate without a user cap.
   @override
   void setBitrate(int? bitrate) {
     AppLogger.log('setting_change', {'setting': 'bitrate', 'value': bitrate ?? 0});
@@ -820,11 +849,11 @@ class RemoteScreenState extends State<RemoteScreen>
     if (viewer == null) return;
     widget.streamStalls?.settingsChanged();
     final maximum = widget.stats?.value.maxBitrate ?? defaultSessionBitrate;
-    final requested = math.min(bitrate ?? defaultSessionBitrate, maximum);
+    final request = SessionBitrateRequest(bitrate, maximum);
     final id = _changeIds.next();
-    _bitrateChange = (id: id, requested: bitrate);
-    viewer.setBitrate(id, requested);
-    _stat((s) => s.copyWith(bitrate: () => bitrate == null ? null : requested));
+    _bitrateChange = (id: id, request: request);
+    viewer.setBitrate(id, request.bps, automatic: request.automatic);
+    _stat((s) => s.copyWith(bitrate: () => request.limit));
   }
 
   void _useH264() {
@@ -838,23 +867,53 @@ class RemoteScreenState extends State<RemoteScreen>
     }
   }
 
+  void setSoftwareDecode(bool on) {
+    if (!mounted) return;
+    unawaited(VideoChoice.setSoftwareDecode(on));
+    if (_phase != RemotePhase.streaming) return;
+    if (widget.target.isAssist) {
+      final zh = S.of(context).isZh;
+      showSessionHint(
+        context,
+        zh ? '已保存解码方式，下次连接生效' : 'Decoding mode saved; applies on next connection',
+      );
+      return;
+    }
+    _decodeNotice.dismiss();
+    _nativeDisplayNotice.dismiss();
+    _initialFocusDone = false;
+    _error = null;
+    _recovery.end();
+    _recovery.detail = null;
+    _retries = 5;
+    _restart(delay: Duration.zero);
+  }
+
   void setVideoCodec(String preference) {
     final viewer = _viewer;
     final stats = widget.stats?.value;
-    if (viewer == null ||
-        stats == null ||
-        widget.displays?.busy == true ||
-        !stats.canSelectCodec(preference)) {
+    if (viewer == null || stats == null) {
       return;
+    }
+    if (widget.displays?.busy == true || !stats.canSelectCodec(preference)) {
+      return;
+    }
+    if (isVideoChoice(preference)) {
+      unawaited(VideoChoice.saveSessionCodec(preference));
     }
     _startupCodec.cancel();
     _decodeNotice.dismiss();
+    _nativeDisplayNotice.dismiss();
     _releaseKeys();
     AppLogger.log('setting_change', {
       'setting': 'codec',
       'codec': codecSettings.contains(preference) ? preference : 'unknown',
     });
     _colorChange = stats.usesColorStream || isColorPreference(preference);
+    _colorChangeCodec = (preference == 'h265-444' || preference == 'h265-hdr')
+        ? preference
+        : null;
+    _lastRequestedCodec = preference;
     _requestVideoCodec(preference);
   }
 
@@ -916,6 +975,7 @@ class RemoteScreenState extends State<RemoteScreen>
 
   void _onEvent(Map<String, Object?> e) {
     if (!mounted) return;
+    if (_systemAudioNotice.receive(context, e['kind'], muted: widget.muted)) return;
     if (_awdlNotice.receive(e)) {
       _awdlNotice.show(context, overPicture: true);
       return;
@@ -967,6 +1027,8 @@ class RemoteScreenState extends State<RemoteScreen>
       case 'route':
         _statsTracker.applyRoute(e);
         route = e['route'] as String? ?? route;
+      case 'stream-options':
+        _stat((s) => s.applyStreamOptions(e));
       case 'video-adapted':
         showAdaptationNotice(context, e, fixedSize: _requestedStreamFormat?.fixedSize ?? false);
         _stat((s) => applyQualityOrVideoEvent(s, e, updateNative: true));
@@ -981,8 +1043,29 @@ class RemoteScreenState extends State<RemoteScreen>
           _preferredFormatId = null;
           _formatRetries = 0;
         }
+      case 'native-display-ready':
+        _nativeDisplayNotice.dismiss();
+        if (!_nativeVideoUnavailable) {
+          _stat((s) => s.copyWith(displayMode: DisplayRenderMode.native));
+        }
       case 'native-display-unavailable':
+        final first = !_nativeVideoUnavailable;
         setState(() => _nativeVideoUnavailable = true);
+        _stat(
+          (s) => s.copyWith(
+            displayMode: DisplayRenderMode.compatibilityFallback,
+          ),
+        );
+        if (first && e['why'] != 'device_lost') {
+          _nativeDisplayNotice.showFallback(
+            context,
+            onRetry: widget.target.isAssist ? null : _retryNativeDisplay,
+          );
+        }
+      case 'local-color-diagnostics':
+        if (ColorDiagnostics.fromJson(e['colorDiagnostics']) case final diag?) {
+          _stat((s) => s.copyWith(viewerColorDiagnostics: diag));
+        }
       case 'color-track':
         _statsTracker.clearLocalStats();
         setState(() => _showHDR = e['codec'] == 'h265-hdr');
@@ -998,15 +1081,60 @@ class RemoteScreenState extends State<RemoteScreen>
           if (mounted) _restorePreferredQuality();
         });
         if (e['kind'] == 'codec-error' && !retrying) {
-          showSessionHint(
-            context,
-            _colorChange || e['id'] == 'color-fallback'
-                ? S.of(context).videoColorError
-                : S.of(context).videoCodecError,
-            kind: SessionHintKind.error,
-          );
+          final isColorErr = _colorChange || e['id'] == 'color-fallback';
+          final latest = widget.stats?.value ?? stats ?? const RemoteStats();
+          if (isColorErr) {
+            final failedCodec = _colorChangeCodec ??
+                (latest.codec == 'h265-hdr' || _showHDR
+                    ? 'h265-hdr'
+                    : latest.codec == 'h265-444'
+                    ? 'h265-444'
+                    : null);
+            if (failedCodec != null) {
+              final attr = ColorAttribution.evaluate(
+                feature: ColorFeature.fromCodec(failedCodec),
+                negotiated: false,
+                hdrActive: false,
+                viewer: latest.viewerColorDiagnostics,
+                host: latest.hostColorDiagnostics,
+                runtimeError: e['error'] is String && (e['error'] as String).isNotEmpty
+                    ? S.of(context).reason(e['error'] as String) ?? (e['error'] as String)
+                    : S.of(context).videoColorError,
+              );
+              showColorUnavailableFeedback(
+                context,
+                attribution: attr,
+                stats: latest,
+                usePage: false,
+                overrideText: S.of(context).videoColorError,
+                kind: SessionHintKind.error,
+              );
+            } else {
+              showVideoCodecErrorFeedback(
+                context,
+                message: S.of(context).videoColorError,
+                stats: latest,
+                usePage: false,
+              );
+            }
+          } else {
+            final base = _lastRequestedCodec == null
+                ? 'h265'
+                : splitVideoChoice(_lastRequestedCodec!).$1;
+            showVideoCodecErrorFeedback(
+              context,
+              message: S.of(context).videoCodecError,
+              stats: latest,
+              usePage: false,
+              initialFocus: VideoCapability.fromCodec(base),
+            );
+          }
         }
-        if (e['kind'] != 'codec-options') _colorChange = false;
+        if (e['kind'] != 'codec-options') {
+          _colorChange = false;
+          _colorChangeCodec = null;
+          _lastRequestedCodec = null;
+        }
         _checkSoftwareDecode();
       case 'linux-render-rate':
         _stat((s) => s.copyWith(renderRates: (
@@ -1077,9 +1205,7 @@ class RemoteScreenState extends State<RemoteScreen>
         if (change == null || change.id != e['id']) break;
         _bitrateChange = null;
         if (e['kind'] == 'quality-applied') {
-          _confirmedBitrate = change.requested == null
-              ? null
-              : (e['bitrate'] as num?)?.toInt();
+          _confirmedBitrate = change.request.confirmedLimit(e['bitrate']);
           _stat((s) => s.copyWith(bitrate: () => _confirmedBitrate));
           break;
         }
@@ -1087,7 +1213,7 @@ class RemoteScreenState extends State<RemoteScreen>
         if (_bitrateRetries < 16 && isRetryableBusyEvent(e)) {
           _bitrateRetries++;
           _bitrateRetry = Timer(const Duration(milliseconds: 500), () {
-            if (mounted) _requestBitrate(change.requested);
+            if (mounted) _requestBitrate(change.request.selected);
           });
           break;
         }
@@ -1145,6 +1271,7 @@ class RemoteScreenState extends State<RemoteScreen>
       case 'error':
         _decodeNotice.dismiss();
         _clipboard?.close();
+        _nativeDisplayNotice.dismiss();
         final codeError = widget.target.isAssist
             ? assistCodeError(context, e)
             : null;
@@ -1169,6 +1296,7 @@ class RemoteScreenState extends State<RemoteScreen>
         if (codeError != null) widget.onAssistCodeError?.call(codeError);
       case 'ended':
         _decodeNotice.dismiss();
+        _nativeDisplayNotice.dismiss();
         _recovery.end();
         _awdlNotice.close();
         _setHostNativeTouch(false);
@@ -1190,13 +1318,28 @@ class RemoteScreenState extends State<RemoteScreen>
           _bitrateRetry?.isActive != true,
     );
     switch (e['kind']) {
-      case 'quality-ready' || 'video-applied' || 'video-error' ||
+      case 'stream-options' || 'quality-ready' || 'video-applied' || 'video-error' ||
           'display-list' || 'display-confirmed' || 'display-error' ||
           'mode-applied' || 'mode-error' ||
           'codec-options' || 'codec-applied' || 'codec-error' ||
           'quality-applied' || 'quality-error':
         _restorePreferredQuality();
     }
+  }
+
+  void _retryNativeDisplay() {
+    if (!mounted ||
+        _phase != RemotePhase.streaming ||
+        widget.target.isAssist) {
+      return;
+    }
+    _nativeDisplayNotice.dismiss();
+    _initialFocusDone = false;
+    _error = null;
+    _recovery.end();
+    _recovery.detail = null;
+    _retries = 5;
+    _restart(delay: Duration.zero);
   }
 
   @override
@@ -1215,6 +1358,7 @@ class RemoteScreenState extends State<RemoteScreen>
 
   void _restart({Duration delay = const Duration(seconds: 1)}) {
     _set(_recovery.active ? RemotePhase.switching : RemotePhase.connecting);
+    _nativeDisplayNotice.dismiss();
     if (_recovery.active && _video != null && _viewer != null) {
       _held = RetainedPicture(
         _viewer!,
@@ -1232,6 +1376,8 @@ class RemoteScreenState extends State<RemoteScreen>
       (s) => s.copyWith(
         clearHostFrameStats: true,
         clearLocalFrameStats: true,
+        clearDisplayMode: true,
+        clearDisplayHz: true,
         pending: false,
         codecPending: false,
       ),
@@ -1278,6 +1424,7 @@ class RemoteScreenState extends State<RemoteScreen>
     _held?.release();
     _recovery.end();
     _formatRetry?.cancel();
+    _systemAudioNotice.reset();
     _awdlNotice.close();
     widget.displays?.removeListener(_onDisplaysChanged);
     widget.multiScreen?.removeListener(_multiScreenChanged);
@@ -1295,6 +1442,7 @@ class RemoteScreenState extends State<RemoteScreen>
     _bitrateRetry?.cancel();
     _startupCodec.cancel();
     _decodeNotice.dismiss();
+    _nativeDisplayNotice.dismiss();
     _clipboardNoticeTimer?.cancel();
     _clipboard?.close();
     unawaited(_events?.cancel());
@@ -1327,11 +1475,9 @@ class RemoteScreenState extends State<RemoteScreen>
       return Texture(textureId:tile.texture ?? viewer.textureId);
     }
     final texture = Texture(textureId: viewer.textureId);
-    final native = _nativeVideoOf(viewer);
-    if (!(_held?.hdr ?? _showHDR) && !native) return texture;
     // SDR and HDR share one native view, so a change between them keeps it.
-    return switch (defaultTargetPlatform) {
-      TargetPlatform.macOS => StatsNativeVideo(
+    return switch (_mainVideoPath(viewer)) {
+      MainVideoPath.macMetal => StatsNativeVideo(
         id: viewer.id,
         child: AppKitView(
           key: ValueKey(viewer.id),
@@ -1341,7 +1487,7 @@ class RemoteScreenState extends State<RemoteScreen>
           hitTestBehavior: PlatformViewHitTestBehavior.transparent,
         ),
       ),
-      TargetPlatform.windows => WindowsHdrViewport(
+      MainVideoPath.windowsViewport => WindowsHdrViewport(
         key: ValueKey(viewer.id),
         viewer: viewer,
         visible: !widget.hideWindowsHdr && widget.remoteWindows?.mainPaused != true,
