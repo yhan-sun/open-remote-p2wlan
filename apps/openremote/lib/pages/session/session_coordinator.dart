@@ -13,6 +13,7 @@ import '../../keyboard.dart';
 import '../../strings.dart';
 import '../video_settings.dart';
 import 'app_launcher.dart';
+import 'reconnect.dart';
 import 'remote_models.dart';
 import 'session_displays.dart';
 import 'session_ipc_protocol.dart';
@@ -227,6 +228,8 @@ class SessionCoordinator extends ChangeNotifier {
 
   Size? _preferredStreamLimit;
   Size? get preferredStreamLimit => _preferredStreamLimit;
+  int? _streamFpsLimit;
+  int? get streamFpsLimit => _streamFpsLimit;
 
   int? _preferredFps;
   int? get preferredFps => _preferredFps;
@@ -362,6 +365,7 @@ class SessionCoordinator extends ChangeNotifier {
     _preferredStreamLimit = readStreamResolution(preferences.read<String>('streamLimit'));
     final fps = preferences.read<int>('fps') ?? 0;
     _preferredFps = fps > 0 ? fps : null;
+    _streamFpsLimit = readStreamFpsLimit(preferences.read<int>('streamFpsLimit'));
     _smooth = preferences.read<bool>('smooth') ?? _smooth;
     if (VideoChoice.supportsSoftwareDecode) {
       unawaited(VideoChoice.softwareDecode().then((on) {
@@ -422,6 +426,24 @@ class SessionCoordinator extends ChangeNotifier {
     _phase = RemotePhase.connecting;
     _problem = null;
     _assistProblem = null;
+    _hostNativeTouch = false;
+    clearMicrophone();
+    onTargetReconfigured?.call();
+    _publishStates();
+  }
+
+  bool get offerAutomaticRoute =>
+      _remote?.relayOnly == true && canRetryAutomaticRoute(_problem);
+
+  void useAutomaticRoute() {
+    final current = _remote;
+    if (current == null || !current.relayOnly) return;
+    displays.reset();
+    launcher.reset();
+    _remote = current.withRelayOnly(false);
+    _phase = RemotePhase.connecting;
+    _connecting = true;
+    _problem = null;
     _hostNativeTouch = false;
     clearMicrophone();
     onTargetReconfigured?.call();
@@ -911,6 +933,14 @@ class SessionCoordinator extends ChangeNotifier {
         onOpenUnlockDialog?.call();
       case 'cmd.quality.bitrate':
         setPreferredBitrate((command.args['bps'] as num?)?.toInt());
+      case 'cmd.quality.streamFpsLimit':
+        final fps = readStreamFpsLimit(command.args['fps']);
+        if (fps != null || command.args['auto'] == true) {
+          _streamFpsLimit = fps;
+          preferences.write('streamFpsLimit', fps ?? 0);
+          onMenuCloseRequested?.call();
+          _publishStates();
+        }
       case 'cmd.quality.streamLimit':
         if (command.args['auto'] == true) {
           setPreferredStreamLimit(null);
@@ -1143,6 +1173,7 @@ class SessionCoordinator extends ChangeNotifier {
       preferredBitrate: _preferredBitrate,
       preferredStreamLimit: _preferredStreamLimit,
       preferredFps: _preferredFps,
+      streamFpsLimit: _streamFpsLimit,
       smooth: _smooth,
       softwareDecode: _softwareDecode,
       remoteWindowsAvailable: remoteWindows.available,

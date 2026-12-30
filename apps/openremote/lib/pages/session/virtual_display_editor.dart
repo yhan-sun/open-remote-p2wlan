@@ -35,7 +35,14 @@ class VirtualDisplaySelection {
 enum _EditorTab { ratio, device }
 
 /// Detects the current controller display/window geometry from [context].
-LocalControllerDisplay detectControllerDisplay(BuildContext context) {
+///
+/// Pass [obstructionInsets] (logical points) when the session avoids screen
+/// cutouts so the detected viewport aspect ratio and pixel target match the
+/// usable picture area.
+LocalControllerDisplay detectControllerDisplay(
+  BuildContext context, {
+  EdgeInsets obstructionInsets = EdgeInsets.zero,
+}) {
   final mq = MediaQuery.of(context);
   final windowPixels = Size(
     (mq.size.width * mq.devicePixelRatio).roundToDouble(),
@@ -46,6 +53,7 @@ LocalControllerDisplay detectControllerDisplay(BuildContext context) {
     devicePixelRatio: mq.devicePixelRatio,
     platform: defaultTargetPlatform,
     physicalScreenPixels: windowPixels,
+    obstructionInsets: obstructionInsets,
   );
 }
 
@@ -140,6 +148,7 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
   late List<int> _supportedScales;
   int? _initialScale;
   int? _scalePercent;
+  bool _scaleCustomized = false;
   VirtualDeviceModel? _selectedModel;
   VirtualDeviceKind? _deviceFilter;
   VirtualOrientation _deviceOrientation = VirtualOrientation.portrait;
@@ -198,19 +207,29 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
         _customRatioController.text = detectedAspect.label;
       }
       _scalePercent = _resolveInitialScale(widget.initialScalePercent);
+      _scaleCustomized = true;
     } else if (_local.isTouch) {
-      // Mobile/tablet controllers default-recommend "本机比例" at crisp high scale.
+      // Mobile/tablet controllers default-recommend "本机比例" at crisp high scale,
+      // unless a remembered scale preference is supplied.
       _preset = VirtualRatioPreset.localDevice;
       _aspect = _local.aspect;
-      _scalePercent = widget.initialScalePercent != null
-          ? _resolveInitialScale(widget.initialScalePercent)
+      final hasRemembered =
+          widget.initialScalePercent != null &&
+          _supportedScales.contains(widget.initialScalePercent);
+      _scalePercent = hasRemembered
+          ? widget.initialScalePercent
           : _preferredHighScale();
+      _scaleCustomized = hasRemembered;
       _selectedModel = _local.matchedModel;
       _deviceOrientation = _local.orientation;
     } else {
       _preset = VirtualRatioPreset.r16x9;
       _aspect = VirtualAspectRatio.r16x9;
+      final hasRemembered =
+          widget.initialScalePercent != null &&
+          _supportedScales.contains(widget.initialScalePercent);
       _scalePercent = _resolveInitialScale(widget.initialScalePercent);
+      _scaleCustomized = hasRemembered;
     }
     _initialScale = _scalePercent;
     _rebuildPlan(preferredPixels: !widget.creating ? initial : null);
@@ -220,12 +239,29 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
   void didUpdateWidget(VirtualDisplayEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
     final nextScales = _resolvedSupportedScales();
-    if (!listEquals(nextScales, _supportedScales) ||
-        oldWidget.isWindowsHost != widget.isWindowsHost) {
-      _supportedScales = nextScales;
-      _scalePercent = _resolveInitialScale(_scalePercent ?? widget.initialScalePercent);
-      _initialScale = _resolveInitialScale(widget.initialScalePercent);
-      _rebuildPlan(preferredPixels: _plan.tiers[_tierIndex].pixels);
+    final scalesChanged = !listEquals(nextScales, _supportedScales) ||
+        oldWidget.isWindowsHost != widget.isWindowsHost;
+    final localChanged =
+        oldWidget.controllerDisplay.physicalPixels !=
+        widget.controllerDisplay.physicalPixels;
+    if (scalesChanged || localChanged) {
+      if (scalesChanged) {
+        _supportedScales = nextScales;
+        _scalePercent = _resolveInitialScale(_scalePercent ?? widget.initialScalePercent);
+        _initialScale = _resolveInitialScale(widget.initialScalePercent);
+      }
+      if (localChanged && _tab == _EditorTab.ratio) {
+        if (_preset == VirtualRatioPreset.localDevice) {
+          _aspect = _local.aspect;
+        } else if (_preset == VirtualRatioPreset.phonePortrait && _local.isPhone) {
+          _aspect = _local.portraitAspect;
+        } else if (_preset == VirtualRatioPreset.phoneLandscape && _local.isPhone) {
+          _aspect = _local.landscapeAspect;
+        }
+      }
+      _rebuildPlan(
+        preferredPixels: localChanged ? null : _plan.tiers[_tierIndex].pixels,
+      );
     }
   }
 
@@ -254,7 +290,11 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
     if (_tab == _EditorTab.device && _selectedModel != null) {
       return _selectedModel!.pixelsFor(_deviceOrientation);
     }
-    return _local.physicalPixels;
+    final target = _local.physicalPixels;
+    if (_local.isTouch && (target.height > target.width) != _aspect.isPortrait) {
+      return target.flipped;
+    }
+    return target;
   }
 
   void _rebuildPlan({Size? preferredPixels}) {
@@ -287,7 +327,7 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
       switch (preset) {
         case VirtualRatioPreset.localDevice:
           _aspect = _local.aspect;
-          if (_local.isTouch) _scalePercent = _preferredHighScale();
+          if (_local.isTouch && !_scaleCustomized) _scalePercent = _preferredHighScale();
         case VirtualRatioPreset.r16x9:
           _aspect = VirtualAspectRatio.r16x9;
         case VirtualRatioPreset.r16x10:
@@ -300,10 +340,10 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
           _aspect = VirtualAspectRatio.r3x2;
         case VirtualRatioPreset.phonePortrait:
           _aspect = _local.isPhone ? _local.portraitAspect : VirtualAspectRatio.phonePortrait;
-          if (_supportedScales.isNotEmpty) _scalePercent = _preferredHighScale();
+          if (_supportedScales.isNotEmpty && !_scaleCustomized) _scalePercent = _preferredHighScale();
         case VirtualRatioPreset.phoneLandscape:
           _aspect = _local.isPhone ? _local.landscapeAspect : VirtualAspectRatio.phoneLandscape;
-          if (_supportedScales.isNotEmpty) _scalePercent = _preferredHighScale();
+          if (_supportedScales.isNotEmpty && !_scaleCustomized) _scalePercent = _preferredHighScale();
         case VirtualRatioPreset.custom:
           if (_customRatioController.text.trim().isEmpty) {
             _customRatioController.text = '9:20';
@@ -338,8 +378,11 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
       _selectedModel = model;
       _deviceOrientation = orientation ?? model.defaultOrientation;
       _aspect = model.aspectFor(_deviceOrientation);
-      // Device model presets recommend a crisp high display scale.
-      if (_supportedScales.isNotEmpty) _scalePercent = _preferredHighScale();
+      // Device model presets recommend a crisp high display scale unless the
+      // user already has an explicit or remembered scale preference.
+      if (_supportedScales.isNotEmpty && !_scaleCustomized) {
+        _scalePercent = _preferredHighScale();
+      }
       _customInvalid = false;
       _rebuildPlan();
     });
@@ -364,6 +407,7 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
     if (_scalePercent == percent || !_supportedScales.contains(percent)) return;
     final previous = _plan.tiers[_tierIndex].pixels;
     setState(() {
+      _scaleCustomized = true;
       _scalePercent = percent;
       _rebuildPlan(preferredPixels: previous);
     });
@@ -534,7 +578,9 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
               _selectedModel ??= _local.matchedModel ?? VirtualDeviceCatalog.models.first;
               _deviceOrientation = _selectedModel!.defaultOrientation;
               _aspect = _selectedModel!.aspectFor(_deviceOrientation);
-              if (_supportedScales.isNotEmpty) _scalePercent = _preferredHighScale();
+              if (_supportedScales.isNotEmpty && !_scaleCustomized) {
+                _scalePercent = _preferredHighScale();
+              }
             }
             _rebuildPlan();
           }),
@@ -831,10 +877,11 @@ class _VirtualDisplayEditorState extends State<VirtualDisplayEditor> {
                   key: const ValueKey('virtual-refresh-adjusted'),
                   style: t.caption.copyWith(color: fg),
                 ),
-              Text(
-                s.virtualPreviewHint,
-                style: t.caption.copyWith(color: fgSub),
-              ),
+              if (!needsWindowsReload)
+                Text(
+                  s.virtualPreviewHint,
+                  style: t.caption.copyWith(color: fgSub),
+                ),
             ],
           ),
         ),

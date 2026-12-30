@@ -5,6 +5,9 @@
 
 package org.openremote.native_plugin
 
+import android.content.Context
+import java.util.concurrent.atomic.AtomicBoolean
+
 /**
  * JNI bridge to the in-process Go `internal/viewer` shared library
  * (`libopenremote_viewer_core.so`, built by `scripts/build-android-core.sh`).
@@ -22,12 +25,36 @@ internal object OpenRemoteViewerCore {
     const val KIND_WINDOW_CONTROL = 12
     const val KIND_CLIPBOARD = 6
 
+    private val providerRegistered = AtomicBoolean(false)
+
     val loaded: Boolean = try {
         System.loadLibrary("openremote_viewer_core")
         true
     } catch (_: UnsatisfiedLinkError) {
         false
     }
+
+    fun init(context: Context) {
+        AndroidNetworkInterfaces.init(context)
+        ensureNetworkProvider()
+    }
+
+    fun ensureNetworkProvider() {
+        if (!loaded) return
+        if (providerRegistered.compareAndSet(false, true)) {
+            try {
+                nativeInitNetworkProvider()
+            } catch (_: Throwable) {
+                providerRegistered.set(false)
+            }
+        }
+    }
+
+    @JvmStatic
+    fun collectNetworkInterfacesJson(): String = AndroidNetworkInterfaces.collectJson()
+
+    @JvmStatic
+    external fun nativeInitNetworkProvider()
 
     @JvmStatic external fun nativeLogStart(directory: String)
     interface FrameListener {

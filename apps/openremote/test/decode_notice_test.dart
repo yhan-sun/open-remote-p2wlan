@@ -17,28 +17,42 @@ import 'package:shared_preferences/shared_preferences.dart';
 const _channel = MethodChannel('openremote_native/remote');
 const _software = '本机只能用 CPU 解码 H.265，画面可能卡顿';
 const _failed = '本机无法解码画面';
+const _useSoftware = '软解 (CPU)';
 const _codecs = [
   {'codec': 'h265', 'hardware': true, 'softwareDecode': true},
   {'codec': 'h264', 'hardware': true},
 ];
 
-/// Opens a session page and returns its event sender and sent commands.
-Future<(Future<void> Function(Map<String, Object?>), List<Map<Object?, Object?>>)> _open(
+/// Opens a session page and returns its event sender, quality commands, and viewerStart calls.
+Future<(
+  Future<void> Function(Map<String, Object?>),
+  List<Map<Object?, Object?>>,
+  List<Map<Object?, Object?>>,
+)> _open(
   WidgetTester tester, {
   required bool phone,
   TargetPlatform? platform,
   String? choice,
+  bool? softwareDecode,
+  bool sendVideoSize = true,
 }) async {
   debugDefaultTargetPlatformOverride =
       platform ?? (phone ? TargetPlatform.android : TargetPlatform.windows);
   tester.view.physicalSize = phone ? const Size(390, 844) : const Size(1280, 800);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
-  SharedPreferences.setMockInitialValues({'viewer.videoDecoder': ?choice});
+  SharedPreferences.setMockInitialValues({
+    'viewer.videoDecoder': ?choice,
+    'viewer.softwareDecode': ?softwareDecode,
+  });
   final commands = <Map<Object?, Object?>>[];
+  final starts = <Map<Object?, Object?>>[];
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(_channel, (call) async {
-    if (call.method == 'viewerStart') return {'id': 'decode', 'textureId': 1};
+    if (call.method == 'viewerStart') {
+      starts.add(Map<Object?, Object?>.from(call.arguments as Map));
+      return {'id': 'decode', 'textureId': 1};
+    }
     if (call.method == 'viewerQuality') {
       commands.add((call.arguments as Map)['command'] as Map<Object?, Object?>);
     }
@@ -66,9 +80,13 @@ Future<(Future<void> Function(Map<String, Object?>), List<Map<Object?, Object?>>
   }
 
   await event({'kind': 'accepted', 'mode': 'control'});
-  await event({'kind': 'video-size', 'width': 1280, 'height': 720});
+  if (sendVideoSize) {
+    await event({'kind': 'video-size', 'width': 1280, 'height': 720});
+  } else {
+    await event({'kind': 'state', 'state': 'connected'});
+  }
   await tester.pump(const Duration(seconds: 1));
-  return (event, commands);
+  return (event, commands, starts);
 }
 
 Future<void> _close(WidgetTester tester) async {
@@ -105,7 +123,7 @@ void main() {
     final name = phone ? 'phone' : 'desktop';
 
     testWidgets('$name offers H.264 once when H.265 decodes on the CPU', (tester) async {
-      final (event, commands) = await _open(tester, phone: phone);
+      final (event, commands, _) = await _open(tester, phone: phone);
       await event({'kind': 'decoder', 'decoder': 'H.265 · CPU → GPU'});
       expect(find.text(_software), findsNothing, reason: 'the codecs are not known yet');
       await event({'kind': 'codec-options', 'codec': 'h265', 'codecPreference': 'auto', 'codecs': _codecs});
@@ -123,12 +141,17 @@ void main() {
       await _close(tester);
     });
 
-    testWidgets('$name reports a picture that cannot be decoded', (tester) async {
-      final (event, commands) = await _open(tester, phone: phone);
+    testWidgets('$name reports a picture that cannot be decoded and offers one-click software decode', (tester) async {
+      final (event, commands, starts) = await _open(tester, phone: phone);
+      expect(starts, hasLength(1));
+      expect(starts.last['softwareDecode'], isNot(true));
+
       await event({'kind': 'codec-options', 'codec': 'h265', 'codecPreference': 'auto', 'codecs': _codecs});
       await event({'kind': 'decode-failed'});
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text(_failed), findsOneWidget);
+      expect(find.text('改用 H.264'), findsOneWidget);
+      expect(find.text(_useSoftware), findsOneWidget);
       commands.clear();
       await tester.tap(find.text('改用 H.264'));
       await tester.pump();
@@ -139,18 +162,54 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text(_failed), findsOneWidget);
       expect(find.text('改用 H.264'), findsNothing);
-      expect(find.text('可在控制菜单的「本机解码」中切换软解'), findsOneWidget);
-      await event({'kind': 'ended'});
+      expect(find.text(_useSoftware), findsOneWidget);
+
+      await tester.tap(find.text(_useSoftware));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.text(_failed), findsNothing);
+      expect(starts.length, greaterThanOrEqualTo(2));
+      expect(starts.last['softwareDecode'], isTrue);
+      await _close(tester);
+    });
+
+    testWidgets('$name switches to software decode from first-frame preparingVideo failure', (tester) async {
+      final (event, _, starts) = await _open(tester, phone: phone, sendVideoSize: false);
+      expect(starts, hasLength(1));
+      expect(starts.last['softwareDecode'], isNot(true));
+
+      await event({'kind': 'decode-failed'});
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(_failed), findsOneWidget);
+      expect(find.text(_useSoftware), findsOneWidget);
+
+      await tester.tap(find.text(_useSoftware));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(starts.length, greaterThanOrEqualTo(2));
+      expect(starts.last['softwareDecode'], isTrue);
       await _close(tester);
     });
   }
 
+  testWidgets('already-software H.264 decode failure suggests reconnecting without duplicate button', (tester) async {
+    final (event, _, _) = await _open(tester, phone: true, softwareDecode: true);
+    await event({'kind': 'codec-options', 'codec': 'h264', 'codecPreference': 'auto', 'codecs': const [{'codec': 'h264', 'hardware': true}]});
+    await event({'kind': 'decode-failed'});
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text(_failed), findsOneWidget);
+    expect(find.text(_useSoftware), findsNothing);
+    expect(find.text('请重新连接后再试'), findsOneWidget);
+    await event({'kind': 'ended'});
+    await _close(tester);
+  });
+
   testWidgets('iOS decode failure suggests reconnecting without software decode', (tester) async {
-    final (event, _) = await _open(tester, phone: true, platform: TargetPlatform.iOS);
+    final (event, _, _) = await _open(tester, phone: true, platform: TargetPlatform.iOS);
     await event({'kind': 'codec-options', 'codec': 'h264', 'codecPreference': 'auto', 'codecs': const [{'codec': 'h264', 'hardware': true}]});
     await event({'kind': 'decode-failed'});
     expect(find.text(_failed), findsOneWidget);
+    expect(find.text(_useSoftware), findsNothing);
     expect(find.text('请重新连接后再试'), findsOneWidget);
     await event({'kind': 'ended'});
     await _close(tester);
@@ -163,7 +222,7 @@ void main() {
     ('the video is H.264', null, 'auto', 'H.264 · CPU'),
   ]) {
     testWidgets('no CPU notice when $reason', (tester) async {
-      final (event, _) = await _open(tester, phone: false, choice: choice);
+      final (event, _, _) = await _open(tester, phone: false, choice: choice);
       await event({'kind': 'codec-options', 'codec': 'h265', 'codecPreference': preference, 'codecs': _codecs});
       await event({'kind': 'decoder', 'decoder': decoder});
       await tester.pump(const Duration(milliseconds: 300));

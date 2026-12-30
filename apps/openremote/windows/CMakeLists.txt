@@ -62,6 +62,14 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# nsd_windows statically links dnsapi.lib for Win10 1903+ DnsService* mDNS APIs,
+# defeating its own runtime build >= 18362 check on Win10 1809 LTSC / Server 2019.
+# Delay-loading lets the app launch and lets nsd_windows fail gracefully on < 1903.
+if(MSVC AND TARGET nsd_windows_plugin)
+  target_link_libraries(nsd_windows_plugin PRIVATE delayimp.lib)
+  target_link_options(nsd_windows_plugin PRIVATE /DELAYLOAD:dnsapi.dll)
+endif()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can
@@ -90,6 +98,21 @@ if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
+endif()
+
+# Bundle MSVC C++ runtime DLLs (vcruntime140*.dll, msvcp140*.dll, concrt140.dll)
+# app-locally so clean Windows 10/11 machines without VC++ Redistributable can launch.
+# UCRT stays unbundled because Windows 10/11 ship it inbox.
+if(MSVC)
+  set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+  set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_NO_WARNINGS TRUE)
+  include(InstallRequiredSystemLibraries)
+  if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+    install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
+      DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+      CONFIGURATIONS Profile;Release
+      COMPONENT Runtime)
+  endif()
 endif()
 
 # LGPL 2.1+ FFmpeg DLLs (avcodec-62.dll, avutil-60.dll) + licenses/ built via

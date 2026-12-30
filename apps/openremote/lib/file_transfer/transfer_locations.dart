@@ -22,10 +22,12 @@ abstract final class TransferLocations {
   /// Notifies the settings page and open transfer windows in this engine.
   static final changes = ValueNotifier<String?>(null);
 
-  static String get _home =>
-      Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'] ?? '';
+  static String get _home => kIsWeb
+      ? ''
+      : (Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'] ?? '');
 
   static String get defaultFolder {
+    if (kIsWeb) return '';
     final home = _home;
     if (home.isEmpty) return '';
     final separator = Platform.pathSeparator;
@@ -53,6 +55,7 @@ abstract final class TransferLocations {
 
   /// The receive folder, created when missing; null if it cannot be used.
   static Future<String?> ensureReceiveFolder() async {
+    if (kIsWeb) return null;
     final folder = await receiveFolder();
     if (folder.isEmpty) return null;
     try {

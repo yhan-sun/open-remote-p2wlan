@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 
 	sigclient "github.com/pepedd864/open-remote/internal/signal/client"
 	sigproto "github.com/pepedd864/open-remote/internal/signal/proto"
@@ -63,6 +64,14 @@ func DialAuthorized(ctx context.Context, origin, role, token string) (*websocket
 
 func Read(ctx context.Context, conn *websocket.Conn) (Message, error) {
 	return sigclient.Read(ctx, conn)
+}
+
+func readMessage(ctx context.Context, conn *websocket.Conn) (*Message, error) {
+	msg := new(Message)
+	if err := wsjson.Read(ctx, conn, msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
 }
 
 func Write(ctx context.Context, conn *websocket.Conn, msg Message) error {

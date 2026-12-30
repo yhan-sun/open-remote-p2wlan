@@ -130,6 +130,14 @@ class ORGlass extends StatelessWidget {
     };
     final tintAlpha = tintOpacity ?? profileTintAlpha;
     final base = elevated ? c.surfaceRaised : c.surface;
+    // Provide a transparent Material and design-system default text style so
+    // floating chrome/popovers mounted above Scaffold (e.g. root overlays or
+    // MaterialApp.builder) never fall back to Flutter's debug underline style.
+    final surfaceChild = Material(
+      type: MaterialType.transparency,
+      textStyle: context.or.text.body,
+      child: child,
+    );
 
     // The host already draws this material behind the window: stay almost
     // clear so it shows through, and skip the Flutter blur entirely.
@@ -145,7 +153,7 @@ class ORGlass extends StatelessWidget {
             color: base.withValues(alpha: e == ORMaterialEffect.liquidGlass ? 0.08 : 0.0),
             borderRadius: borderRadius,
           ),
-          child: child,
+          child: surfaceChild,
         ),
       );
     }
@@ -180,7 +188,7 @@ class ORGlass extends StatelessWidget {
               )
             : null,
       ),
-      child: child,
+      child: surfaceChild,
     );
     if (blur > 0 && !nativeBlur) {
       content = BackdropFilter(

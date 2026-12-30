@@ -40,6 +40,8 @@ VoidCallback? showSessionHint(
   String? tip,
   String? actionLabel,
   VoidCallback? onAction,
+  String? secondaryActionLabel,
+  VoidCallback? onSecondaryAction,
   VoidCallback? onDetails,
   String? detailsTooltip,
   Duration? hold,
@@ -60,6 +62,13 @@ VoidCallback? showSessionHint(
           : () {
               remove();
               onAction();
+            },
+      secondaryActionLabel: secondaryActionLabel,
+      onSecondaryAction: secondaryActionLabel == null || onSecondaryAction == null
+          ? null
+          : () {
+              remove();
+              onSecondaryAction();
             },
       onDetails: onDetails == null
           ? null
@@ -92,6 +101,8 @@ class _SessionHint extends StatefulWidget {
     required this.tip,
     required this.actionLabel,
     required this.onAction,
+    this.secondaryActionLabel,
+    this.onSecondaryAction,
     this.onDetails,
     this.detailsTooltip,
     required this.onDone,
@@ -103,6 +114,8 @@ class _SessionHint extends StatefulWidget {
   final String? tip;
   final String? actionLabel;
   final VoidCallback? onAction;
+  final String? secondaryActionLabel;
+  final VoidCallback? onSecondaryAction;
   final VoidCallback? onDetails;
   final String? detailsTooltip;
   final VoidCallback onDone;
@@ -111,7 +124,7 @@ class _SessionHint extends StatefulWidget {
   /// Long error messages need longer to read. An action needs time to reach.
   Duration get hold =>
       customHold ??
-      ((onAction != null || onDetails != null)
+      ((onAction != null || onSecondaryAction != null || onDetails != null)
           ? const Duration(seconds: 6)
           : Duration(milliseconds: math.min(5000, 1800 + 40 * (text.length + (tip?.length ?? 0)))));
 
@@ -156,11 +169,16 @@ class _SessionHintState extends State<_SessionHint> with SingleTickerProviderSta
       tip: widget.tip,
       actionLabel: widget.actionLabel,
       onAction: widget.onAction,
+      secondaryActionLabel: widget.secondaryActionLabel,
+      onSecondaryAction: widget.onSecondaryAction,
       onDetails: widget.onDetails,
       detailsTooltip: widget.detailsTooltip,
     );
     return IgnorePointer(
-      ignoring: widget.onAction == null && widget.onDetails == null,
+      ignoring:
+          widget.onAction == null &&
+          widget.onSecondaryAction == null &&
+          widget.onDetails == null,
       child: SafeArea(
         minimum: const EdgeInsets.all(ORSpace.md),
         child: Center(
@@ -192,6 +210,8 @@ class SessionHintCard extends StatelessWidget {
     this.tip,
     this.actionLabel,
     this.onAction,
+    this.secondaryActionLabel,
+    this.onSecondaryAction,
     this.onDetails,
     this.detailsTooltip,
   });
@@ -201,6 +221,8 @@ class SessionHintCard extends StatelessWidget {
   final String? tip;
   final String? actionLabel;
   final VoidCallback? onAction;
+  final String? secondaryActionLabel;
+  final VoidCallback? onSecondaryAction;
   final VoidCallback? onDetails;
   final String? detailsTooltip;
 
@@ -211,76 +233,117 @@ class SessionHintCard extends StatelessWidget {
       color: Colors.white,
       decoration: TextDecoration.none,
     );
-    return SessionCardSurface(
-      // A button must not squeeze its message.
-      maxWidth: (onAction == null && onDetails == null) ? 340 : 420,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Flexible(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    leading,
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(text, maxLines: 4, overflow: TextOverflow.ellipsis, style: message),
-                    ),
-                  ],
-                ),
-                if (tip case final tip?) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    tip,
-                    textAlign: TextAlign.center,
-                    style: t.caption.copyWith(fontSize: 11, color: Colors.white, decoration: TextDecoration.none),
-                  ),
-                ],
-              ],
+    final hasPrimary = onAction != null && actionLabel != null;
+    final hasSecondary =
+        onSecondaryAction != null && secondaryActionLabel != null;
+    final hasAnyAction = hasPrimary || hasSecondary;
+    final messageColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            leading,
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(text, maxLines: 4, overflow: TextOverflow.ellipsis, style: message),
             ),
-          ),
-          if (onAction != null && actionLabel != null) ...[
-            const SizedBox(width: ORSpace.sm),
-            SessionCardButton(label: actionLabel!, onTap: onAction!),
           ],
-          if (onDetails != null) ...[
-            const SizedBox(width: ORSpace.sm),
-            Tooltip(
-              message: detailsTooltip ?? '!',
-              child: Semantics(
-                button: true,
-                label: detailsTooltip ?? '!',
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    key: const ValueKey('session-hint-details-button'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: onDetails,
-                    child: Container(
-                      width: 24,
-                      height: 24,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: const Color(0x38FFFFFF),
-                        shape: BoxShape.circle,
-                        border: Border.all(color: const Color(0x66FFFFFF), width: 0.7),
-                      ),
-                      child: const Icon(
-                        Icons.priority_high_rounded,
-                        color: Colors.white,
-                        size: 14,
-                      ),
+        ),
+        if (tip case final tip?) ...[
+          const SizedBox(height: 2),
+          Text(
+            tip,
+            textAlign: TextAlign.center,
+            style: t.caption.copyWith(fontSize: 11, color: Colors.white, decoration: TextDecoration.none),
+          ),
+        ],
+      ],
+    );
+    final detailsButton = onDetails == null
+        ? null
+        : Tooltip(
+            message: detailsTooltip ?? '!',
+            child: Semantics(
+              button: true,
+              label: detailsTooltip ?? '!',
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  key: const ValueKey('session-hint-details-button'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onDetails,
+                  child: Container(
+                    width: 24,
+                    height: 24,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: const Color(0x38FFFFFF),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: const Color(0x66FFFFFF), width: 0.7),
+                    ),
+                    child: const Icon(
+                      Icons.priority_high_rounded,
+                      color: Colors.white,
+                      size: 14,
                     ),
                   ),
                 ),
               ),
             ),
-          ],
-        ],
-      ),
+          );
+    return SessionCardSurface(
+      // A button must not squeeze its message.
+      maxWidth: (!hasAnyAction && onDetails == null) ? 340 : 420,
+      child: hasPrimary && hasSecondary
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(child: messageColumn),
+                    if (detailsButton case final button?) ...[
+                      const SizedBox(width: ORSpace.sm),
+                      button,
+                    ],
+                  ],
+                ),
+                const SizedBox(height: ORSpace.sm),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: ORSpace.sm,
+                  runSpacing: ORSpace.xs,
+                  children: [
+                    SessionCardButton(label: actionLabel!, onTap: onAction!),
+                    SessionCardButton(
+                      label: secondaryActionLabel!,
+                      onTap: onSecondaryAction!,
+                    ),
+                  ],
+                ),
+              ],
+            )
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(child: messageColumn),
+                if (hasPrimary) ...[
+                  const SizedBox(width: ORSpace.sm),
+                  SessionCardButton(label: actionLabel!, onTap: onAction!),
+                ] else if (hasSecondary) ...[
+                  const SizedBox(width: ORSpace.sm),
+                  SessionCardButton(
+                    label: secondaryActionLabel!,
+                    onTap: onSecondaryAction!,
+                  ),
+                ],
+                if (detailsButton case final button?) ...[
+                  const SizedBox(width: ORSpace.sm),
+                  button,
+                ],
+              ],
+            ),
     );
   }
 }

@@ -29,7 +29,6 @@ import (
 	sigclient "github.com/pepedd864/open-remote/internal/signal/client"
 	sigproto "github.com/pepedd864/open-remote/internal/signal/proto"
 	"github.com/pion/webrtc/v4"
-	"github.com/wlynxg/anet"
 )
 
 type Command struct {
@@ -343,6 +342,7 @@ type viewerSession struct {
 	mediaPauseDirty  bool
 	observeStartup   bool
 	inputDiagnostics hostio.ViewerInputDiagnostics
+	clickFeedback    clickFeedback
 	startupConnected bool
 	canRejoin        bool
 	legacyRejoin     <-chan time.Time
@@ -365,6 +365,7 @@ func (s *viewerSession) close() {
 	if s.stats != nil {
 		s.stats.Stop()
 	}
+	s.clickFeedback.stop()
 	for i := len(s.peers) - 1; i >= 0; i-- {
 		viewerFECs.Delete(s.peers[i])
 		_ = s.peers[i].Close()
@@ -537,6 +538,9 @@ func runWithCodecs(ctx context.Context, origin string, includeLoopback bool, cod
 	if join.RelayOnly && !accepted.RelayOnly {
 		return fmt.Errorf("信令服务器不支持指定安全中转")
 	}
+	if accepted.RelayOnly && !sigproto.HasTURN(accepted.ICEServers) {
+		return &signalingError{code: sigproto.ErrRelayDisabled, message: "服务器未配置可用的 TURN 中转"}
+	}
 	if loopbackOnly && !sigproto.OnlyLoopbackTURN(accepted.ICEServers) {
 		return fmt.Errorf("本地查看器仅允许回环中继")
 	}
@@ -602,6 +606,7 @@ func runWithCodecs(ctx context.Context, origin string, includeLoopback bool, cod
 	answerSDP := hostio.AdvertiseCodecs(s.pc.LocalDescription().SDP, codecs)
 	answerSDP = hostio.AdvertiseSoftCodecs(answerSDP, SoftwareCodecs)
 	answerSDP = hostio.AdvertiseFEC(answerSDP, hostio.FECXOR1)
+	answerSDP = hostio.AdvertiseRTPFEC(answerSDP, hostio.FECRTPRS1)
 	if s.multiScreen.enabled {
 		answerSDP = hostio.AdvertiseMultiScreen(answerSDP)
 	}
@@ -653,13 +658,14 @@ func (s *viewerSession) createInitialPeer() error {
 		config.ICECandidatePoolSize = 1
 	}
 	s.stage("gather_start")
-	pc, err := newAPI(se).NewPeerConnection(config)
+	fec := newFECReceiver()
+	pc, err := newAPIWithFEC(se, fec).NewPeerConnection(config)
 	if err != nil {
 		return err
 	}
 	s.pc = pc
 	s.peers = append(s.peers, pc)
-	s.fec = newFECReceiver()
+	s.fec = fec
 	viewerFECs.Store(pc, s.fec)
 	var relay, gathered atomic.Bool
 	observe := func(c *webrtc.ICECandidate) {
@@ -749,9 +755,9 @@ func (s *viewerSession) createInitialPeer() error {
 func (s *viewerSession) answerInitialPeer(setup context.Context, offerSDP string) error {
 	pc := s.pc
 	if s.canRejoin && (!s.includeLoopback || s.accepted.Handoff) {
-		// Use Pion’s Android-aware provider. Restricted netlink can make
-		// net.InterfaceAddrs empty while the ICE agent already sees wlan0.
-		networks, _ := anet.InterfaceAddrs()
+		// Use the platform-aware provider. Restricted netlink can make
+		// net.InterfaceAddrs and anet fail while the platform bridge sees wlan0.
+		networks, _ := rtc.SystemInterfaceAddrs()
 		offerSDP, s.initial = splitInitialOffer(offerSDP, networks)
 		if len(s.initial.first) > 0 {
 			s.stage("initial_candidates_staged")
@@ -800,6 +806,7 @@ func (s *viewerSession) handlePeerState(st viewerPeerState) (bool, error) {
 		}
 		s.deadline.Stop()
 		s.isConnected = true
+		s.clickFeedback.reset()
 		s.setGamepadOnline(true)
 		s.measured = time.Now()
 		s.previousFrames, s.previousBytes = s.meters.frames.Load(), s.meters.bytes.Load()
@@ -845,6 +852,10 @@ func (s *viewerSession) handleChannelOpen(opened peerChannel) {
 		return
 	}
 	dc := opened.channel
+	if dc.Label() == "input-v1" && s.channels[dc.Label()] != dc {
+		s.clickFeedback.reset()
+		s.clickFeedback.sequence = 0
+	}
 	s.channels[dc.Label()] = dc
 	if dc.Label() == "quality-v1" {
 		s.frameClock.begin(opened.peer, dc, time.Now())
@@ -912,6 +923,7 @@ func (s *viewerSession) sampleStats() {
 			}
 			s.previousReceived, s.previousLost = received, lost
 		}
+		s.clickFeedback.observe(now, sample)
 		s.out.event(sample)
 		if s.observeStartup && s.accepted.Mode == sigproto.ModeControl {
 			s.out.event(Event{Kind: "viewer-input-diagnostics", ViewerInput: &s.inputDiagnostics})
@@ -1034,6 +1046,8 @@ func (s *viewerSession) recoverPath() error {
 func (s *viewerSession) loop() error {
 	for {
 		select {
+		case <-s.clickFeedback.due:
+			s.sendClickFeedback(time.Now())
 		case now := <-s.watchPath:
 			s.checkPath(now)
 		case <-s.recovery.Retry:

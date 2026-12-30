@@ -14,7 +14,7 @@ import 'http_client_io.dart';
 /// server pings it). Reconnects with backoff until [close].
 class PresenceConnection {
   PresenceConnection._(this._origin, this._token, this._device, this._isPrivateHost, this._proxy, this._onState, this._onDevicesChanged, this._onListApps, this._onDeviceTool, this._onDisplayInvite, this._displayReady, this._refreshDevice, this._onDeviceUpdate, this._onNotificationsChanged,
-      this._onTakeover, this._onTakeoverEnded, {bool replacing = false}) : _registered = replacing {
+      this._onTakeover, this._onTakeoverEnded, this._wakeFiles, this._wakeTerminal, this._onWakeService, {bool replacing = false}) : _registered = replacing {
     unawaited(_run());
   }
 
@@ -31,12 +31,17 @@ class PresenceConnection {
   final void Function()? _onNotificationsChanged;
   final Future<String> Function(String, String, String, String)? _onTakeover;
   final void Function(String)? _onTakeoverEnded;
+  final bool _wakeFiles;
+  final bool _wakeTerminal;
+  final void Function(String mode)? _onWakeService;
   String? _takeover;
   final Future<Map<String, Object>> Function()? _refreshDevice;
   final void Function(Object? invite)? _onDisplayInvite;
   bool _displayReady;
   bool _displaySupported = false;
   bool _lanBusy = false, _canReportLanBusy = false;
+  bool _wakeSupported = false;
+  bool get wakeSupported => _wakeSupported;
   WebSocket? _socket;
   bool _closed = false;
   bool _registered;
@@ -46,7 +51,7 @@ class PresenceConnection {
     return PresenceConnection._(_origin, _token, _device, _isPrivateHost, _proxy,
         _onState, _onDevicesChanged, _onListApps, _onDeviceTool, _onDisplayInvite,
         _displayReady, _refreshDevice, _onDeviceUpdate, _onNotificationsChanged,
-        _onTakeover, _onTakeoverEnded,
+        _onTakeover, _onTakeoverEnded, _wakeFiles, _wakeTerminal, _onWakeService,
         replacing: true).._lanBusy = _lanBusy;
   }
 
@@ -71,6 +76,8 @@ class PresenceConnection {
         socket.pingInterval = const Duration(seconds: 5);
         socket.add(jsonEncode({'kind': 'register', 'device': device,
           if (_onTakeover != null) 'takeoverApproval': true,
+          if (_wakeFiles) 'wakeFiles': true,
+          if (_wakeTerminal) 'wakeTerminal': true,
           if (_registered) 'replacePresence': true,
         }));
         _registered = true;
@@ -85,8 +92,14 @@ class PresenceConnection {
               _displaySupported = m['displayReady'] == true;
               _sendDisplayReady();
               _canReportLanBusy = m['lanBusySupported'] == true;
+              _wakeSupported = m['wakeSupported'] == true;
               if (_lanBusy) _sendLanBusy();
               _onState?.call(true);
+            case 'wake-service':
+              final mode = m['mode'];
+              if (ready && !_closed && (mode == 'files' || mode == 'terminal')) {
+                _onWakeService?.call(mode as String);
+              }
             case 'list-apps':
               final id = m['requestId'];
               if (ready && !_closed && id is String) _onListApps?.call(id);
@@ -120,6 +133,7 @@ class PresenceConnection {
       _socket = null;
       _displaySupported = false;
       _canReportLanBusy = false;
+      _wakeSupported = false;
       if (_closed) break;
       await Future<void>.delayed(delay);
       delay = delay * 2 > const Duration(seconds: 30) ? const Duration(seconds: 30) : delay * 2;
@@ -187,5 +201,6 @@ PresenceConnection? openPresence(Uri origin, String token, Map<String, Object> d
         bool Function(String host) isPrivateHost, ProxySettings proxy, void Function(bool online)? onState, void Function()? onDevicesChanged, void Function(String requestId)? onListApps,
         void Function(Object? tool)? onDeviceTool, void Function(Object? invite)? onDisplayInvite, bool displayReady,
         Future<Map<String, Object>> Function()? refreshDevice, [void Function(Object?)? onDeviceUpdate, void Function()? onNotificationsChanged,
-        Future<String> Function(String, String, String, String)? onTakeover, void Function(String)? onTakeoverEnded]) =>
-    PresenceConnection._(origin, token, device, isPrivateHost, proxy, onState, onDevicesChanged, onListApps, onDeviceTool, onDisplayInvite, displayReady, refreshDevice, onDeviceUpdate, onNotificationsChanged, onTakeover, onTakeoverEnded);
+        Future<String> Function(String, String, String, String)? onTakeover, void Function(String)? onTakeoverEnded,
+        bool wakeFiles = false, bool wakeTerminal = false, void Function(String mode)? onWakeService]) =>
+    PresenceConnection._(origin, token, device, isPrivateHost, proxy, onState, onDevicesChanged, onListApps, onDeviceTool, onDisplayInvite, displayReady, refreshDevice, onDeviceUpdate, onNotificationsChanged, onTakeover, onTakeoverEnded, wakeFiles, wakeTerminal, onWakeService);

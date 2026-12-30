@@ -61,7 +61,11 @@ constexpr size_t kMaxFrame = 4 << 20;
 
 class Pipe {
  public:
-  Pipe(HANDLE handle, HANDLE service, HANDLE revoked) : handle_(handle), service_(service), revoked_(revoked) {}
+  Pipe(HANDLE handle, HANDLE service, HANDLE revoked, bool login)
+      : handle_(handle), service_(service), revoked_(revoked), login_(login) {}
+  bool MayUseDesktop() const {
+    return !login_ || InputDesktopName() == "Winlogon";
+  }
   ~Pipe() {
     if (service_) ::CloseHandle(service_);
     if (revoked_) ::CloseHandle(revoked_);
@@ -84,7 +88,7 @@ class Pipe {
     uint8_t header[5] = {kind, static_cast<uint8_t>(size >> 24), static_cast<uint8_t>(size >> 16),
                          static_cast<uint8_t>(size >> 8), static_cast<uint8_t>(size)};
     std::lock_guard<std::mutex> lock(write_);
-    if (kind != kCommand && !Active()) return false;
+    if (kind != kCommand && (!Active() || !MayUseDesktop())) return false;
     return WriteAll(header, 5) && WriteAll(data, size);
   }
 
@@ -101,6 +105,7 @@ class Pipe {
   HANDLE handle_;
   HANDLE service_;
   HANDLE revoked_;
+  const bool login_;
   std::mutex write_;
 };
 
@@ -190,6 +195,7 @@ class InputThread {
       }
       if (!pipe_->Active()) return;
       AttachToInputDesktop();
+      if (!pipe_->MayUseDesktop()) return;
       if (keep_alive) {
         input.KeepTouchAlive();
         continue;
@@ -241,8 +247,9 @@ class InputThread {
 int wmain(int argc, wchar_t** argv) {
   if (argc != 6 || wcscmp(argv[1], L"--protected-v3") != 0) return 2;
   const bool unlock = wcscmp(argv[3], L"control-unlock") == 0;
-  const bool control = unlock || wcscmp(argv[3], L"control") == 0;
-  if (!control && wcscmp(argv[3], L"view") != 0) return 2;
+  const bool login = wcscmp(argv[3], L"login-view") == 0 || wcscmp(argv[3], L"login-control") == 0;
+  const bool control = unlock || wcscmp(argv[3], L"control") == 0 || wcscmp(argv[3], L"login-control") == 0;
+  if (!login && !control && wcscmp(argv[3], L"view") != 0) return 2;
   const DWORD service_pid = std::wcstoul(argv[4], nullptr, 10);
   if (!service_pid) return 2;
   {
@@ -279,7 +286,7 @@ int wmain(int argc, wchar_t** argv) {
   }
   HANDLE service = ::OpenProcess(SYNCHRONIZE, FALSE, service_pid);
   HANDLE revoked = ::OpenEventW(SYNCHRONIZE, FALSE, argv[5]);
-  auto pipe = std::make_shared<Pipe>(handle, service, revoked);
+  auto pipe = std::make_shared<Pipe>(handle, service, revoked, login);
   if (!service || !revoked || !pipe->Active()) {
     ::CloseHandle(handle);
     if (com_ok) ::CoUninitialize();
@@ -336,6 +343,8 @@ int wmain(int argc, wchar_t** argv) {
     const auto* command = std::get_if<EncodableMap>(&*value);
     if (!command) continue;
     const std::string what = json::Str(*command, "kind");
+    if (login && (!pipe->MayUseDesktop() || (what != "start" && what != "stop" &&
+          what != "keyframe" && what != "bitrate" && what != "input"))) break;
     if (!AllowsLiveDeskCommand(pipe->Active(), control, unlock, what)) {
       ::SecureZeroMemory(body.data(), body.size());
       continue;

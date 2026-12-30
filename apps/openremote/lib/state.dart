@@ -127,6 +127,8 @@ class AppState extends ChangeNotifier {
   static const _approvalKey = 'host.confirmRemoteAccess';
   static const _privacyKey = 'host.privacyScreen';
   static const _lockKey = 'host.lockOnEnd';
+  // Kept under the legacy preference key for upgrade compatibility; forces
+  // relay-only connections (skipping LAN and P2P direct routes).
   static const _preferRelayKey = 'network.preferRelay';
   static const _proxyModeKey = 'network.proxyMode';
   static const _proxyUrlKey = 'network.proxyUrl';
@@ -262,14 +264,21 @@ class AppState extends ChangeNotifier {
   String? _hostProblem;
   int _terminalEpoch = 0;
   Timer? _terminalRetry;
+  Timer? _terminalIdleTimer;
   int _terminalFailures = 0;
+  bool _terminalStarting = false;
   FilesProcess? _terminalHost;
   final _terminalRequests = <String, ({IncomingRequest request, Completer<bool> answer})>{};
   final _terminalPeers = <String, String>{};
+  final _terminalActiveIds = <String>{};
   FilesProcess? _filesHost;
   Timer? _filesRetry;
+  Timer? _filesIdleTimer;
   int _filesEpoch = 0;
   int _filesFailures = 0;
+  bool _filesStarting = false;
+  bool _filesBusy = false;
+  bool _serviceWakeMode = false;
   IncomingRequest? _filesRequest;
 
   IncomingRequest? get incomingFilesRequest =>
@@ -295,8 +304,19 @@ class AppState extends ChangeNotifier {
   Future<bool> _saveApproval(bool value) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      return await prefs.setBool(_approvalKey, value);
+      final saved = await prefs.setBool(_approvalKey, value);
+      if (!saved) {
+        AppLogger.log('prefs_state_error', {
+          'op': 'save_approval',
+          'reason': 'write_false',
+        });
+      }
+      return saved;
     } catch (_) {
+      AppLogger.log('prefs_state_error', {
+        'op': 'save_approval',
+        'reason': 'exception',
+      });
       return false;
     }
   }
@@ -510,17 +530,35 @@ class AppState extends ChangeNotifier {
       prefs = await SharedPreferences.getInstance();
     } catch (_) {
       // No platform storage (tests, some web contexts).
+      AppLogger.log('prefs_state_error', {
+        'op': 'restore_open',
+        'reason': 'exception',
+      });
     }
-    var id = prefs?.getString(_deviceKey);
+    final rawId = prefs?.get(_deviceKey);
+    var id = rawId is String ? rawId : null;
     if (id == null || !RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) {
       final r = Random.secure();
       id = List.generate(
         16,
         (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0'),
       ).join();
-      try {
-        await prefs?.setString(_deviceKey, id);
-      } catch (_) {}
+      if (prefs != null) {
+        try {
+          final saved = await prefs.setString(_deviceKey, id);
+          if (!saved) {
+            AppLogger.log('prefs_state_error', {
+              'op': 'restore_device_id',
+              'reason': 'write_false',
+            });
+          }
+        } catch (_) {
+          AppLogger.log('prefs_state_error', {
+            'op': 'restore_device_id',
+            'reason': 'exception',
+          });
+        }
+      }
     }
     client.device = LocalDevice(
       id: id,
@@ -529,23 +567,32 @@ class AppState extends ChangeNotifier {
     );
     final approval = prefs?.get(_approvalKey);
     if (prefs == null || (approval != null && approval is! bool)) {
+      AppLogger.log('prefs_state_error', {
+        'op': 'restore_approval',
+        'reason': prefs == null ? 'unavailable' : 'invalid_type',
+      });
       _failedApprovalValue = true;
       _applyApproval(true);
     } else {
       _applyApproval(approval == true);
     }
-    _hostPrivacy = prefs?.getBool(_privacyKey) ?? false;
-    _hostLockOnEnd = prefs?.getBool(_lockKey) ?? false;
-    _preferRelay = prefs?.getBool(_preferRelayKey) ?? false;
-    _proxyMode = prefs?.getString(_proxyModeKey) ?? 'none';
-    _proxyUrl = prefs?.getString(_proxyUrlKey) ?? '';
+    _hostPrivacy = prefs?.get(_privacyKey) == true;
+    _hostLockOnEnd = prefs?.get(_lockKey) == true;
+    _preferRelay = prefs?.get(_preferRelayKey) == true;
+    final savedProxyMode = prefs?.get(_proxyModeKey);
+    _proxyMode = savedProxyMode is String ? savedProxyMode : 'none';
+    final savedProxyUrl = prefs?.get(_proxyUrlKey);
+    _proxyUrl = savedProxyUrl is String ? savedProxyUrl : '';
     client.configureProxy(mode: _proxyMode, url: _proxyUrl);
-    _readNotificationIds =
-        (prefs?.getStringList(_readNotificationsKey) ?? const <String>[]).toSet();
-    _automaticHostUpdate = prefs?.getBool(_automaticHostUpdateKey) ?? false;
+    final rawReadNotifications = prefs?.get(_readNotificationsKey);
+    _readNotificationIds = rawReadNotifications is List
+        ? rawReadNotifications.whereType<String>().toSet()
+        : {};
+    _automaticHostUpdate = prefs?.get(_automaticHostUpdateKey) == true;
 
     if (prefs != null) _startLan(prefs);
-    final raw = prefs?.getString(_sessionKey);
+    final rawSession = prefs?.get(_sessionKey);
+    final raw = rawSession is String ? rawSession : null;
     StoredSession? saved;
     if (raw != null) {
       try {
@@ -555,7 +602,8 @@ class AppState extends ChangeNotifier {
     // A stored empty address always wins. Some 0.2.5 installs used the
     // build-time suggestion and saved only the signed-in session. When the
     // new build has no suggestion, recover the origin of a valid session.
-    final savedServer = prefs?.getString(_serverKey);
+    final rawServer = prefs?.get(_serverKey);
+    final savedServer = rawServer is String ? rawServer : null;
     final recoverOrigin =
         !kIsWeb && savedServer == null && defaultServer.isEmpty && saved != null;
     final server = serverLocked
@@ -596,12 +644,21 @@ class AppState extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       final session = client.session;
-      if (session == null) {
-        await prefs.remove(_sessionKey);
-      } else {
-        await prefs.setString(_sessionKey, jsonEncode(session.toJson()));
+      final saved = session == null
+          ? await prefs.remove(_sessionKey)
+          : await prefs.setString(_sessionKey, jsonEncode(session.toJson()));
+      if (!saved) {
+        AppLogger.log('prefs_state_error', {
+          'op': 'save_session',
+          'reason': 'write_false',
+        });
       }
-    } catch (_) {}
+    } catch (_) {
+      AppLogger.log('prefs_state_error', {
+        'op': 'save_session',
+        'reason': 'exception',
+      });
+    }
   }
 
   /// Validates and switches server. A blank address removes it. Throws
@@ -616,7 +673,8 @@ class AppState extends ChangeNotifier {
         serverCompatibility = null;
       });
     } else {
-      final origin = OpenRemoteClient.normalizeServer(v);
+      final allowHttp = serverLocked && v == Uri.base.origin;
+      final origin = OpenRemoteClient.normalizeServer(v, allowHttp: allowHttp);
       if (origin.toString() == client.server?.toString()) return;
       if (save && client.signedIn) {
         // Revoke on the old origin before replacing it. Native LAN sessions
@@ -629,7 +687,7 @@ class AppState extends ChangeNotifier {
         _covers.reset();
         if (save) unawaited(_covers.cache.clear());
       }
-      client.setServer(origin.toString());
+      client.setServer(origin.toString(), allowHttp: allowHttp);
       // A different server ends the stored sign-in (restore() passes
       // save: false and reads the session afterwards).
       if (save) unawaited(_saveSession());
@@ -646,8 +704,19 @@ class AppState extends ChangeNotifier {
     if (!save) return;
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_serverKey, _server);
-    } catch (_) {}
+      final saved = await prefs.setString(_serverKey, _server);
+      if (!saved) {
+        AppLogger.log('prefs_state_error', {
+          'op': 'save_server',
+          'reason': 'write_false',
+        });
+      }
+    } catch (_) {
+      AppLogger.log('prefs_state_error', {
+        'op': 'save_server',
+        'reason': 'exception',
+      });
+    }
   }
 
   Future<void> _readServerCompatibility(Uri origin) async {

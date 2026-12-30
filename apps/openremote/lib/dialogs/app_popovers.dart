@@ -152,6 +152,7 @@ void showAppMenu(BuildContext anchor) {
           ORMenuItem(
             label: s.settings,
             icon: AppIcons.settings,
+            isKeyCombo: true,
             shortcut: defaultTargetPlatform == TargetPlatform.macOS
                 ? '⌘,'
                 : 'Ctrl+,',

@@ -278,8 +278,9 @@ func migrateLogin(oldApp, newApp string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(value, `"`+oldApp+`"`) {
+	next, ok := migratedLoginCommand(value, oldApp, newApp)
+	if !ok {
 		return nil
 	}
-	return key.SetStringValue(Name, `"`+newApp+`"`)
+	return key.SetStringValue(Name, next)
 }

@@ -68,6 +68,7 @@ func (p *senderPacer) allowKey(now time.Time) bool {
 }
 
 func (p *measuredPacer) resetEvidence(now time.Time) {
+	p.settling.Store(false)
 	p.rttMu.Lock()
 	p.srtt, p.peakRTT, p.lastRTTAt = 0, 0, time.Time{}
 	p.rttMu.Unlock()
@@ -75,7 +76,7 @@ func (p *measuredPacer) resetEvidence(now time.Time) {
 		q.mu.Lock()
 		q.rtt.Store(0)
 		q.firstMediaAck, q.lastMediaAck, q.cleanUntil, q.lastClean, q.unackedSince = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
-		q.lastPressure = time.Time{}
+		q.lastPressure, q.lastCongested = time.Time{}, time.Time{}
 		q.queueRise, q.relayProof, q.trialAck = time.Time{}, time.Time{}, time.Time{}
 		q.relayRecovery, q.keyRequested = false, false
 		q.rejectedKeyCost = 0
@@ -95,14 +96,26 @@ func (p *measuredPacer) resetEvidence(now time.Time) {
 	}
 }
 
+// Use one extra parity shard only if both loss windows show damage and the
+// direct path still has headroom. Never increase the repair or wire allowance.
+// A delayed receiver report alone can describe an earlier queue drop.
+func (s *hostSession) spareParity(cur, age, ackAge time.Duration, loss, twcc, wire int) bool {
+	return cur >= 60*time.Millisecond && age < 50*time.Millisecond &&
+		ackAge >= 0 && ackAge <= 250*time.Millisecond &&
+		min(loss, twcc) >= 60 && max(loss, twcc) >= 80 && max(loss, twcc) <= 150 &&
+		!s.customBitrate && s.pathName == "direct" && !s.multiScreen.started && !s.windowRemote.hasActive() &&
+		s.estimateReceived && !s.estimateStale && s.sentRate >= fecLowBitrateCeiling &&
+		s.sentRate <= min(wire, s.lastEstimate)/2
+}
+
 func (s *hostSession) updateProtection(now time.Time, p *measuredPacer, loss int, cur, peak time.Duration) {
 	q := p.bounded
 	s.rttWin.observe(now, cur)
 	ready := s.rttWin.baselineReady(now)
 	age, _, _ := q.state(now)
 	q.mu.Lock()
-	pressure := !q.lastPressure.IsZero() && now.Sub(q.lastPressure) <= 500*time.Millisecond
-	lossBP := q.lossBP
+	congestedPath := !q.lastCongested.IsZero() && now.Sub(q.lastCongested) <= 500*time.Millisecond
+	lossBP, lastAck := q.lossBP, q.lastMediaAck
 	q.mu.Unlock()
 	// Combine 1 s RTCP RR loss with fast (~100 ms) TWCC media loss so RTX
 	// share and FEC react immediately to Wi-Fi loss bursts.
@@ -111,12 +124,17 @@ func (s *hostSession) updateProtection(now time.Time, p *measuredPacer, loss int
 	// see transient Wi-Fi loss bursts without bottleneck tail-drop; do not
 	// slash RTX share to 5% or suppress FEC for 2 s in that state.
 	appLimitedDirect := p.direct && age == 0 && s.sentRate > 0 && int64(s.sentRate) < p.rate.Load()/4
-	congested := age >= 100*time.Millisecond || (pressure && !appLimitedDirect)
+	congested := age >= 100*time.Millisecond || (congestedPath && !appLimitedDirect)
 	p.congested.Store(congested)
+	// Use the previous full second of wire service, not a single small frame.
+	p.settling.Store(appLimitedDirect && !congestedPath && !s.customBitrate &&
+		s.sentRate < compactVideoCap/2 && effectiveLoss <= 200)
 	share := 0.10
 	switch {
 	case congested:
 		share = 0.05
+	case p.direct && effectiveLoss >= 80:
+		share = 0.45
 	case effectiveLoss >= 60:
 		share = 0.35
 	case effectiveLoss >= 25:
@@ -130,6 +148,8 @@ func (s *hostSession) updateProtection(now time.Time, p *measuredPacer, loss int
 	q.mu.Unlock()
 	if entry, ok := senderFECs.Load(s.activePeer.Load()); ok {
 		f := entry.(*fecSender)
+		f.spare.Store(p.direct && !congested && !congestedPath && f.rtpEnabled.Load() &&
+			s.spareParity(cur, age, now.Sub(lastAck), loss, lossBP/10, int(p.rate.Load())))
 		f.updateMetrics(now, effectiveLoss, cur, s.sentRate, congested, ready)
 		// Do not let the normal hold period outlive a congestion transition.
 		if congested || p.rate.Load() < int64(hostio.MinVideoBitrate*2) {

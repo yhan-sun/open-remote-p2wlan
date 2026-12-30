@@ -77,6 +77,7 @@ class OpenRemoteNativePlugin : public flutter::Plugin {
   bool drop_ole_initialized_ = false;
   void* drop_target_ = nullptr;
   // Close-to-tray preference and active shell notification icon.
+  bool main_window_ = false;
   bool close_to_tray_ = false;
   bool allow_close_ = false;
   bool chinese_ = true;

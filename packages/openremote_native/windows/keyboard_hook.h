@@ -157,12 +157,40 @@ class KeyboardHook {
     return false;
   }
 
-  int Mods() const {
+  // Side-specific modifier bitmask matching Dart's KeySideMods:
+  // bit 0: ControlLeft, 1: ControlRight, 2: AltLeft, 3: AltRight,
+  // bit 4: ShiftLeft,   5: ShiftRight,   6: MetaLeft, 7: MetaRight.
+  int SideMods() const {
+    int side = 0;
+    const bool lctrl = (::GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+    const bool rctrl = (::GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
+    if (lctrl) side |= 1 << 0;
+    if (rctrl) side |= 1 << 1;
+    if (!lctrl && !rctrl && (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) side |= 1 << 0;
+
+    const bool lalt = (::GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
+    const bool ralt = (::GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+    if (lalt) side |= 1 << 2;
+    if (ralt) side |= 1 << 3;
+    if (!lalt && !ralt && (::GetAsyncKeyState(VK_MENU) & 0x8000) != 0) side |= 1 << 2;
+
+    const bool lshift = (::GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+    const bool rshift = (::GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+    if (lshift) side |= 1 << 4;
+    if (rshift) side |= 1 << 5;
+    if (!lshift && !rshift && (::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) side |= 1 << 4;
+
+    if (down_.count(VK_LWIN) || win_injected_) side |= 1 << 6;
+    if (down_.count(VK_RWIN)) side |= 1 << 7;
+    return side;
+  }
+
+  static int ModsFromSide(int side_mods) {
     int mods = 0;
-    if (::GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= 1;
-    if (::GetAsyncKeyState(VK_MENU) & 0x8000) mods |= 2;
-    if (::GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= 4;
-    if (down_.count(VK_LWIN) || down_.count(VK_RWIN) || win_injected_) mods |= 8;
+    if (side_mods & ((1 << 0) | (1 << 1))) mods |= 1;
+    if (side_mods & ((1 << 2) | (1 << 3))) mods |= 2;
+    if (side_mods & ((1 << 4) | (1 << 5))) mods |= 4;
+    if (side_mods & ((1 << 6) | (1 << 7))) mods |= 8;
     return mods;
   }
 
@@ -194,11 +222,12 @@ class KeyboardHook {
       return false;
     }
     const bool repeat = down && down_.count(vk) > 0;
+    const int current_side_mods = SideMods() & ~(IsWin(vk) ? ((1 << 6) | (1 << 7)) : 0);
+    const int current_mods = ModsFromSide(current_side_mods);
     if (down && !repeat) {
-      const int mods = Mods() & ~(IsWin(vk) ? 8 : 0);
-      if (Excepted(mods, name)) {
+      if (Excepted(current_mods, name)) {
         passed_.insert(vk);
-        if (!IsWin(vk) && (mods & 8) && !win_injected_) {
+        if (!IsWin(vk) && (current_mods & 8) && !win_injected_) {
           // Win was taken: give the system Win and then this key, in order.
           INPUT in[2]{};
           in[0].type = INPUT_KEYBOARD;
@@ -215,7 +244,6 @@ class KeyboardHook {
         return false;
       }
     }
-    const int current_mods = Mods() & ~(IsWin(vk) ? 8 : 0);
     if (down) {
       down_.insert(vk);
     } else {
@@ -225,7 +253,8 @@ class KeyboardHook {
              {Value("code"), Value(name)},
              {Value("down"), Value(down)},
              {Value("repeat"), Value(repeat)},
-             {Value("mods"), Value(current_mods)}});
+             {Value("mods"), Value(current_mods)},
+             {Value("sideMods"), Value(current_side_mods)}});
     return true;
   }
 

@@ -5,6 +5,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 
@@ -37,18 +38,21 @@ class MePage extends StatelessWidget {
       icon: icon,
       plainIcon: true,
       title: title,
-      showChevron: true,
+      showChevron: onTap != null,
+      expandTrailing: value != null,
       trailing: value == null
           ? null
-          : ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 170),
-              child: Text(
-                value,
-                overflow: TextOverflow.ellipsis,
-                style: t.label.copyWith(color: c.textTertiary),
-              ),
+          : Text(
+              // Keep the full address for editing and accessibility. Plain
+              // HTTP stays explicit so it cannot look like an HTTPS origin.
+              value.startsWith('https://') ? value.substring('https://'.length) : value,
+              semanticsLabel: value,
+              textAlign: TextAlign.end,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: t.label.copyWith(color: c.textTertiary),
             ),
-      onTap: onTap ?? () {},
+      onTap: onTap,
     );
 
     final scan = (g.loggedIn || g.supportsLan) && canScanQr
@@ -117,13 +121,14 @@ class MePage extends StatelessWidget {
                     value: g.supportsLan && g.server.isEmpty && !g.loggedIn
                         ? s.serverSetupHint
                         : serverLabel(s, g),
-                    onTap: () => editServer(context),
+                    onTap: g.serverLocked ? null : () => editServer(context),
                   ),
-                  row(
-                    ORIcons.received,
-                    s.downloadedFiles,
-                    onTap: () => unawaited(openDownloads(context)),
-                  ),
+                  if (!kIsWeb)
+                    row(
+                      ORIcons.received,
+                      s.downloadedFiles,
+                      onTap: () => unawaited(openDownloads(context)),
+                    ),
                 ],
               ),
               const SizedBox(height: ORSpace.lg),

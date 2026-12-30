@@ -23,6 +23,7 @@ import 'process_session_window.dart';
 /// Modifier bits of a [KeyCombo].
 abstract final class KeyMods {
   static const ctrl = 1, alt = 2, shift = 4, meta = 8;
+  static const plain = ctrl | alt | shift;
 
   /// The bit of a modifier key ('ControlLeft' …), 0 for other keys.
   static int of(String code) => switch (code) {
@@ -35,6 +36,42 @@ abstract final class KeyMods {
 
   /// The modifiers among [codes].
   static int ofAll(Iterable<String> codes) => codes.fold(0, (m, c) => m | of(c));
+}
+
+/// Exact left/right modifier bits reported by native keyboard hooks.
+abstract final class KeySideMods {
+  static const controlLeft = 1 << 0;
+  static const controlRight = 1 << 1;
+  static const altLeft = 1 << 2;
+  static const altRight = 1 << 3;
+  static const shiftLeft = 1 << 4;
+  static const shiftRight = 1 << 5;
+  static const metaLeft = 1 << 6;
+  static const metaRight = 1 << 7;
+  static const plainMask =
+      controlLeft | controlRight | altLeft | altRight | shiftLeft | shiftRight;
+
+  static const _plainGroups = <(int, String, int, String, int)>[
+    (KeyMods.ctrl, 'ControlLeft', controlLeft, 'ControlRight', controlRight),
+    (KeyMods.alt, 'AltLeft', altLeft, 'AltRight', altRight),
+    (KeyMods.shift, 'ShiftLeft', shiftLeft, 'ShiftRight', shiftRight),
+  ];
+
+  static const _plainEntries = <(String, int, int, int)>[
+    ('ControlLeft', KeyMods.ctrl, controlLeft, controlLeft | controlRight),
+    ('ControlRight', KeyMods.ctrl, controlRight, controlLeft | controlRight),
+    ('AltLeft', KeyMods.alt, altLeft, altLeft | altRight),
+    ('AltRight', KeyMods.alt, altRight, altLeft | altRight),
+    ('ShiftLeft', KeyMods.shift, shiftLeft, shiftLeft | shiftRight),
+    ('ShiftRight', KeyMods.shift, shiftRight, shiftLeft | shiftRight),
+  ];
+
+  /// Reduces side-specific modifier bits to a [KeyMods] bitmask.
+  static int toMods(int sideMods) =>
+      ((sideMods & (controlLeft | controlRight)) != 0 ? KeyMods.ctrl : 0) |
+      ((sideMods & (altLeft | altRight)) != 0 ? KeyMods.alt : 0) |
+      ((sideMods & (shiftLeft | shiftRight)) != 0 ? KeyMods.shift : 0) |
+      ((sideMods & (metaLeft | metaRight)) != 0 ? KeyMods.meta : 0);
 }
 
 /// A key with the modifiers held: ⌃⌥U is (ctrl|alt, 'KeyU'). A modifier on
@@ -478,6 +515,8 @@ class KeyPipeline {
   final _sent = <String, String>{};
   final _kept = <String>{};
   final _ran = <String>{};
+  final _synthesized = <String>{};
+  final _earlyReleased = <String>{};
 
   /// Modifiers held here.
   int get mods => KeyMods.ofAll(_down);
@@ -506,6 +545,74 @@ class KeyPipeline {
     };
   }
 
+  /// Releases Windows plain modifiers (Ctrl/Alt/Shift) still marked held here
+  /// when an authoritative native hook snapshot reports them up (either a
+  /// WM_KEYUP raced behind WH_KEYBOARD_LL, or Flutter dropped a pre-focus up).
+  List<SendKey> releaseStaleWindowsModifiers({
+    required int systemMods,
+    int? systemSideMods,
+  }) {
+    if (viewerOs != 'windows') return const [];
+    final released = <SendKey>[];
+    for (final (code, modBit, sideBit, groupMask) in KeySideMods._plainEntries) {
+      if (!_down.contains(code)) continue;
+      final groupUp = (systemMods & modBit) == 0;
+      final sideUp =
+          systemSideMods != null &&
+          (systemSideMods & groupMask) != 0 &&
+          (systemSideMods & sideBit) == 0;
+      if (!groupUp && !sideUp) continue;
+      _down.remove(code);
+      _synthesized.remove(code);
+      _ran.remove(code);
+      _kept.remove(code);
+      final sent = _sent.remove(code);
+      _earlyReleased.add(code);
+      if (sent != null) released.add(SendKey(sent, false));
+    }
+    return released;
+  }
+
+  /// Restores Windows plain modifiers (Ctrl/Alt/Shift) reported held by the OS
+  /// when a forwarded key arrives before Flutter's WM_KEYDOWN (or after a
+  /// modifier was held before focus).
+  List<SendKey> restoreWindowsModifiers({
+    required int systemMods,
+    int? systemSideMods,
+    int hardwareSideMods = 0,
+    bool passthrough = false,
+  }) {
+    if (viewerOs != 'windows') return const [];
+    final restored = <SendKey>[];
+    for (final (modBit, leftCode, leftBit, rightCode, rightBit)
+        in KeySideMods._plainGroups) {
+      final groupSide = systemSideMods != null
+          ? systemSideMods & (leftBit | rightBit)
+          : 0;
+      final bool wantLeft;
+      final bool wantRight;
+      if (groupSide != 0) {
+        wantLeft = (groupSide & leftBit) != 0;
+        wantRight = (groupSide & rightBit) != 0;
+      } else {
+        if ((systemMods & modBit) == 0 || (mods & modBit) != 0) continue;
+        final hwLeft = (hardwareSideMods & leftBit) != 0;
+        final hwRight = (hardwareSideMods & rightBit) != 0;
+        wantLeft = hwLeft || !hwRight;
+        wantRight = hwRight;
+      }
+      for (final (want, code) in [(wantLeft, leftCode), (wantRight, rightCode)]) {
+        if (!want || _down.contains(code)) continue;
+        final action = handle(code, down: true, passthrough: passthrough);
+        if (action is SendKey) {
+          _synthesized.add(code);
+          restored.add(action);
+        }
+      }
+    }
+    return restored;
+  }
+
   /// [passthrough]: system shortcuts go to the remote now, so exceptions
   /// apply. [systemMods]: optional live modifier bitmask from the OS/Flutter
   /// keyboard state, merged when matching local shortcuts so combos remain
@@ -518,8 +625,14 @@ class KeyPipeline {
     int systemMods = 0,
   }) {
     if (down) {
+      _earlyReleased.remove(code);
+      if (_synthesized.remove(code)) return const DropKey();
       final again = repeat || _down.contains(code);
-      final held = mods & ~KeyMods.of(code);
+      // On Windows, Ctrl/Alt/Shift travel via WM_KEYDOWN while non-modifier
+      // keys arrive via WH_KEYBOARD_LL (or a modifier may predate focus).
+      // Match exceptions against live plain modifiers before forwarding.
+      final heldPlain = viewerOs == 'windows' ? systemMods & KeyMods.plain : 0;
+      final held = (mods | heldPlain) & ~KeyMods.of(code);
       final localHeld = (mods | systemMods) & ~KeyMods.of(code);
       _down.add(code);
       if (again) {
@@ -542,10 +655,21 @@ class KeyPipeline {
       _sent[code] = mapped;
       return SendKey(mapped, true);
     }
-    _down.remove(code);
-    if (_ran.remove(code)) return const DropKey();
-    if (_kept.remove(code)) return const KeepLocal();
+    _synthesized.remove(code);
+    final wasDown = _down.remove(code);
+    if (_ran.remove(code)) {
+      _earlyReleased.remove(code);
+      return const DropKey();
+    }
+    if (_kept.remove(code)) {
+      _earlyReleased.remove(code);
+      return const KeepLocal();
+    }
     final sent = _sent.remove(code);
+    if (!wasDown && sent == null && _earlyReleased.remove(code)) {
+      return const DropKey();
+    }
+    _earlyReleased.remove(code);
     // A release without a press here (it was pressed before the window had
     // focus): send it anyway so nothing stays stuck there.
     return SendKey(sent ?? mapKey(code, _activeMap), false);
@@ -558,6 +682,8 @@ class KeyPipeline {
     _sent.clear();
     _kept.clear();
     _ran.clear();
+    _synthesized.clear();
+    _earlyReleased.clear();
   }
 }
 

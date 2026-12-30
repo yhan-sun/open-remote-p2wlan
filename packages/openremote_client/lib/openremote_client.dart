@@ -75,6 +75,10 @@ abstract class _OpenRemoteClientBase {
 
   PresenceConnection? _presence;
 
+  /// Whether the connected signal server acknowledged on-demand wake for
+  /// auxiliary services (`files` / `terminal`) on the current presence socket.
+  bool get presenceWakeSupported => _presence?.wakeSupported == true;
+
   /// Reports [device] online on the account until sign-out, a server change
   /// or [close]; reconnects on its own. Browsers are not devices: they only
   /// listen for changes (`/api/account/events`). No-op without a session.
@@ -95,6 +99,9 @@ abstract class _OpenRemoteClientBase {
     DeviceSoftware? software,
     void Function(SecondDisplayInvite)? onDisplayInvite,
     bool displayReady = false,
+    bool wakeFiles = false,
+    bool wakeTerminal = false,
+    void Function(String mode)? onWakeService,
   }) {
     final origin = _origin, token = _token, d = device;
     if (!_presenceEnabled || origin == null || token == null || d == null)
@@ -150,6 +157,11 @@ abstract class _OpenRemoteClientBase {
       onTakeover == null ? null : (id, mode, name, platform) =>
           _generation == generation ? onTakeover(id, mode, name, platform) : Future.value('deny'),
       onTakeoverEnded,
+      wakeFiles,
+      wakeTerminal,
+      onWakeService == null ? null : (mode) {
+        if (_generation == generation) onWakeService(mode);
+      },
     );
   }
 
@@ -210,9 +222,10 @@ abstract class _OpenRemoteClientBase {
   }
 
   /// Normalises a server address. A bare host means HTTPS; plain HTTP is
-  /// allowed only for loopback and private LAN hosts. Throws
-  /// [ORClientFailure.invalidServer].
-  static Uri _normalizeServer(String input) {
+  /// allowed only for loopback and private LAN hosts unless [allowHttp] is
+  /// set (used when a same-origin web build talks to the origin it loaded from).
+  /// Throws [ORClientFailure.invalidServer].
+  static Uri _normalizeServer(String input, {bool allowHttp = false}) {
     var text = input.trim();
     if (!text.contains('://')) text = 'https://$text';
     final rawAuthority = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://([^/?#]+)')
@@ -230,7 +243,7 @@ abstract class _OpenRemoteClientBase {
         (parsed.path.isNotEmpty && parsed.path != '/') ||
         (parsed.hasPort && (parsed.port <= 0 || parsed.port > 65535)) ||
         !(scheme == 'https' ||
-            (scheme == 'http' && _isPrivateHost(parsed.host)))) {
+            (scheme == 'http' && (allowHttp || _isPrivateHost(parsed.host))))) {
       throw const ORClientFailure(ORClientFailure.invalidServer);
     }
     return Uri(
@@ -261,8 +274,8 @@ abstract class _OpenRemoteClientBase {
   }
 
   /// Switches server; signs out locally when it changes.
-  void setServer(String address) {
-    final origin = _normalizeServer(address);
+  void setServer(String address, {bool allowHttp = false}) {
+    final origin = _normalizeServer(address, allowHttp: allowHttp);
     if (origin == _origin) return;
     _origin = origin;
     _reset();
@@ -454,8 +467,8 @@ class OpenRemoteClient extends _OpenRemoteClientBase
 
   static int _now() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
-  static Uri normalizeServer(String input) =>
-      _OpenRemoteClientBase._normalizeServer(input);
+  static Uri normalizeServer(String input, {bool allowHttp = false}) =>
+      _OpenRemoteClientBase._normalizeServer(input, allowHttp: allowHttp);
 
   static bool isPrivateHost(String host) =>
       _OpenRemoteClientBase._isPrivateHost(host);

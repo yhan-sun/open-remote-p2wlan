@@ -53,6 +53,20 @@ void main() {
         throwsA(isA<ORClientFailure>()),
       );
       expect(
+        () => OpenRemoteClient.normalizeServer('http://nas.home.arpa:8080'),
+        throwsA(isA<ORClientFailure>()),
+      );
+      expect(
+        OpenRemoteClient.normalizeServer(
+          'http://nas.home.arpa:8080',
+          allowHttp: true,
+        ).toString(),
+        'http://nas.home.arpa:8080',
+      );
+      final webClient = OpenRemoteClient()
+        ..setServer('http://nas.home.arpa:8080', allowHttp: true);
+      expect(webClient.server.toString(), 'http://nas.home.arpa:8080');
+      expect(
         () => OpenRemoteClient.normalizeServer('https://example.com/path'),
         throwsA(isA<ORClientFailure>()),
       );

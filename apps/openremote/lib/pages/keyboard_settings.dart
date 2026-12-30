@@ -104,9 +104,10 @@ class _KeyboardSectionState extends State<KeyboardSection> {
         final showMac = widget.mobile || _thisOs != 'macos';
         Widget capsLockMap({required bool toWindows}) => ORListRow(
           title: toWindows ? s.macCapsLock : 'Caps Lock',
-          trailing: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 166),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
+          titleWidget: toWindows ? _macKeyLabel(context, const ['Caps Lock ⇪'], s.macCapsLock) : null,
+          trailing: SizedBox(
+            width: 166,
+            child: Row(children: [
               Icon(Icons.arrow_forward_rounded, size: 16, color: context.or.colors.textTertiary),
               const SizedBox(width: ORSpace.sm),
               Flexible(
@@ -194,15 +195,16 @@ class _KeyboardSectionState extends State<KeyboardSection> {
               header: s.mapToWindows,
               footer: s.mapToWindowsHint,
               children: [
-                for (final (role, label) in [
-                  (KeyRole.meta, 'Command ⌘'),
-                  (KeyRole.alt, 'Option ⌥'),
-                  (KeyRole.control, 'Control ⌃'),
-                  (KeyRole.backspace, 'Delete ⌫'),
-                  (KeyRole.delete, s.fnDelete),
+                for (final (role, label, keys) in [
+                  (KeyRole.meta, 'Command', const ['⌘']),
+                  (KeyRole.alt, 'Option', const ['⌥']),
+                  (KeyRole.control, 'Control', const ['⌃']),
+                  (KeyRole.backspace, 'Delete', const ['⌫']),
+                  (KeyRole.delete, s.fnDelete, const ['fn', '⌫']),
                 ])
                   _MapRow(
-                    label: label,
+                    label: _mac || role == KeyRole.delete ? label : '$label ${keys.single}',
+                    keys: _mac ? keys : null,
                     value: _k.toWindows[role]!,
                     options: KeyRole.deletes.contains(role)
                         ? const [(KeyRole.backspace, 'Backspace'), (KeyRole.delete, 'Delete')]
@@ -296,9 +298,20 @@ class MobileKeyboardSettingsPage extends StatelessWidget {
   }
 }
 
+Widget _macKeyLabel(BuildContext context, List<String> keys, String label) => Wrap(
+  spacing: ORSpace.sm,
+  runSpacing: ORSpace.xs,
+  crossAxisAlignment: WrapCrossAlignment.center,
+  children: [
+    ORKeyCaps(keys: keys),
+    Text(label, style: context.or.text.body),
+  ],
+);
+
 /// "Command ⌘  →  [Win ▾]".
 class _MapRow extends StatelessWidget {
-  const _MapRow({required this.label, required this.value, required this.options, required this.onChanged});
+  const _MapRow({required this.label, required this.value, required this.options, required this.onChanged, this.keys});
+  final List<String>? keys;
   final String label;
   final String value;
   final List<(String, String)> options;
@@ -310,6 +323,7 @@ class _MapRow extends StatelessWidget {
     final current = options.firstWhere((o) => o.$1 == value, orElse: () => options.first);
     return ORListRow(
       title: label,
+      titleWidget: keys == null ? null : _macKeyLabel(context, keys!, label),
       trailing: Row(mainAxisSize: MainAxisSize.min, children: [
         Icon(Icons.arrow_forward_rounded, size: 16, color: c.textTertiary),
         const SizedBox(width: ORSpace.sm),
@@ -491,6 +505,7 @@ class _ExceptionsDialog extends StatelessWidget {
                   for (final combo in presets)
                     ORListRow(
                       title: combo.caps(mac: _mac).join(' '),
+                      titleWidget: _mac ? ORKeyCaps(keys: combo.caps(mac: true)) : null,
                       trailing: ORSwitch(
                         value: settings.exceptions.contains(combo),
                         onChanged: (on) => settings.update(
@@ -500,6 +515,7 @@ class _ExceptionsDialog extends StatelessWidget {
                   for (final combo in custom)
                     ORListRow(
                       title: combo.caps(mac: _mac).join(' '),
+                      titleWidget: _mac ? ORKeyCaps(keys: combo.caps(mac: true)) : null,
                       trailing: ORButton(
                         label: s.remove,
                         variant: ORButtonVariant.ghost,

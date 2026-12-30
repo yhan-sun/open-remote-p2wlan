@@ -158,6 +158,16 @@ func (t *TouchPoints) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ClickRepairChannel carries optional lossy copies of absolute clicks.
+// The leading uint64 (big endian) is the 1-based position of the message
+// on this peer's reliable input-v1 stream, including non-click messages.
+const ClickRepairChannel = "click-repair-v1"
+
+func (input Input) RepairableClick() bool {
+	return input.Kind == "click" && !input.AtPointer && input.TargetDisplay == "" &&
+		input.TargetWindow == 0 && input.MultiScreenEpoch == 0 && input.WindowEpoch == 0
+}
+
 // Input is a user gesture in the viewer. Native hosts map browser key names to platform key codes.
 type Input struct {
 	Kind         string  `json:"kind"`

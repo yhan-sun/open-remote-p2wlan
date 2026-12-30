@@ -146,7 +146,7 @@ type senderPacer struct {
 	fastWindows           bool
 	wifi                  atomic.Bool
 
-	firstMediaAck, lastMediaAck, cleanUntil, lastClean, unackedSince, lastPressure time.Time
+	firstMediaAck, lastMediaAck, cleanUntil, lastClean, unackedSince, lastPressure, lastCongested time.Time
 
 	keyCredit                       float64 // idle surplus usable only by one key picture
 	lastKeyRequest                  time.Time
@@ -752,7 +752,9 @@ func (p *senderPacer) accrue(now time.Time) {
 	p.credit = min(maxCredit, available)
 	repairRate := bytesPerSecond * p.repairFraction()
 	repairBurst := 0.040
-	if p.repairFraction() >= 0.20 {
+	if p.repairFraction() >= 0.40 {
+		repairBurst = 0.120
+	} else if p.repairFraction() >= 0.20 {
 		repairBurst = 0.080
 	}
 	p.repairCredit = min(max(1400, repairRate*repairBurst), p.repairCredit+elapsed*repairRate)
@@ -1030,6 +1032,24 @@ func (p *senderPacer) run() {
 			p.sent(packet, now, err)
 		}
 	}
+}
+
+func (p *senderPacer) writeFEC(mediaSSRC uint32, header *rtp.Header, payload []byte) error {
+	p.mu.Lock()
+	var writer interceptor.RTPWriter
+	if !p.closed {
+		if stream := p.media[mediaSSRC]; stream != nil {
+			writer = stream.writer
+		}
+	}
+	p.mu.Unlock()
+	if writer == nil {
+		return io.ErrClosedPipe
+	}
+	attrs := make(interceptor.Attributes, 1)
+	attrs.Set(senderDepartureKey{}, true)
+	_, err := writer.Write(header, payload, attrs)
+	return err
 }
 
 func (p *senderPacer) Close() error {

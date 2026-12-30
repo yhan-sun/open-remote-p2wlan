@@ -452,7 +452,10 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       if (widget.onFiles != null &&
           remote != null &&
           _remoteKey.currentState?.canControl == true) {
-        widget.onFiles!(remote, _coordinator.stats.value.route == 'relay');
+        widget.onFiles!(
+          remote,
+          remote.relayOnly || _coordinator.stats.value.route == 'relay',
+        );
       }
     };
     _coordinator.onDisconnect = widget.onExit;
@@ -625,6 +628,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
   Widget _failureActions(BuildContext context) {
     final s = S.of(context);
     final problem = _coordinator.assistProblem;
+    final offerAutoRoute = problem == null && _coordinator.offerAutomaticRoute;
     final close = ORButton(
       label: s.close,
       size: ORButtonSize.small,
@@ -639,11 +643,17 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       children: [
         close,
         if (!signInExpired(_coordinator.problem)) ORButton(
-          label: problem == null ? s.remoteDisplayReconnect : s.connectWithCode,
+          label: problem != null
+              ? s.connectWithCode
+              : offerAutoRoute
+              ? s.useAutomaticRoute
+              : s.remoteDisplayReconnect,
           size: ORButtonSize.small,
-          onPressed: problem == null
-              ? () => _remoteKey.currentState?.reconnect()
-              : () => unawaited(_retryAssistCode(problem)),
+          onPressed: problem != null
+              ? () => unawaited(_retryAssistCode(problem))
+              : offerAutoRoute
+              ? _coordinator.useAutomaticRoute
+              : () => _remoteKey.currentState?.reconnect(),
         ),
       ],
     );
@@ -740,6 +750,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       onPictureFocusRequested: () {
         if (mounted && !_menuOpen) _remoteKey.currentState?.focusPicture();
       },
+      onPointerLockRequested: () => _remoteKey.currentState?.lockPointer(),
       menuOpenOverride: _menuCloseSignal,
       hdrFloatingBallKey: _hdrFloatingBall,
       hdrMicrophoneButtonKey: _hdrMicrophoneButton,
@@ -785,6 +796,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
             preferredLimit: _coordinator.preferredStreamLimit,
             smooth: _coordinator.smooth,
             preferredFps: _coordinator.preferredFps ?? _displayFrameRate(context),
+            streamFpsLimit: _coordinator.streamFpsLimit,
             security: _coordinator.security,
             unlock: _coordinator.unlock,
             displays: _coordinator.displays,
@@ -794,6 +806,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
             sendShortcuts: _coordinator.sendShortcuts && controlsReady,
             onLocalShortcut: _onLocalShortcut,
             onHookUnavailable: _onHookUnavailable,
+            onUseSoftwareDecode: () => _coordinator.setSoftwareDecode(true),
             hideWindowsHdr:
                 _menuOpen ||
                 _menuMounted ||

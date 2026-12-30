@@ -49,9 +49,25 @@ enum PairingService {
 
   private static func perform(_ method: String, _ args: [String: Any]) -> Any? {
     guard let (label, requirement) = signingIdentity(), let slot = args["slot"] as? String,
-      UUID(uuidString: slot)?.uuidString.lowercased() == slot,
-      let pin = args["pin"] as? String, pin.utf8.count == 64,
-      pin.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+      UUID(uuidString: slot)?.uuidString.lowercased() == slot else { return nil }
+    let expected = args["pin"] as? String
+    let enrolling = method == "pairingServiceEnroll"
+    // An existing installation doesn't have a running LAN helper yet. Read
+    // only its original key, before installing anything. Never mint a new one.
+    var seed = Data()
+    defer { seed.resetBytes(in: 0..<seed.count) }
+    let pin: String
+    if enrolling {
+      guard let stored = UnlockVault.pairingSeed(slot, managed: args["managed"] as? Bool == true) else { return nil }
+      seed = stored
+      guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else { return nil }
+      pin = key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+      guard expected == nil || expected == pin else { return nil }
+    } else {
+      guard let expected, expected.utf8.count == 64,
+        expected.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+      pin = expected
+    }
 
     func request(_ action: String, data: Data? = nil) -> Data? {
       var object = ["action": action, "slot": slot, "pin": pin]
@@ -68,27 +84,18 @@ enum PairingService {
         let input = Data(base64Encoded: str), let signature = request("sign", data: input),
         signature.count == 64 else { return nil }
       return signature.base64EncodedString()
-    case "pairingServiceRestore":
-      guard var seed = UnlockVault.pairingSeed(slot, managed: args["managed"] as? Bool == true) else { return false }
-      defer { seed.resetBytes(in: 0..<seed.count) }
-      guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else { return false }
-      return key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined() == pin
-    case "pairingServiceAdopt":
-      // Called only on explicit enrollment. Keep the old item for rollback.
-      guard let prompt = args["prompt"] as? String, !prompt.isEmpty else { return false }
-      if request("certificate") != nil { return true }
+    case "pairingServiceEnroll":
+      guard let prompt = args["prompt"] as? String, !prompt.isEmpty else { return nil }
+      if request("certificate") != nil { return pin }
       if !FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/\(label).plist") {
         guard let path = Bundle.main.url(forAuxiliaryExecutable: "openremote-pairing")?.path,
           (try? AWDLHelper.authorize(installScript(label, requirement, path), prompt: prompt)) == true
-          else { return false }
+          else { return nil }
       }
-      guard var seed = UnlockVault.pairingSeed(slot, managed: args["managed"] as? Bool == true) else { return false }
-      defer { seed.resetBytes(in: 0..<seed.count) }
-      guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed),
-        key.publicKey.rawRepresentation.map({ String(format: "%02x", $0) }).joined() == pin,
-        request("adopt", data: seed) == key.publicKey.rawRepresentation,
-        request("certificate") != nil else { return false }
-      return true
+      guard let adopted = request("adopt", data: seed),
+        adopted.map({ String(format: "%02x", $0) }).joined() == pin,
+        request("certificate") != nil else { return nil }
+      return pin
     default: return nil
     }
   }

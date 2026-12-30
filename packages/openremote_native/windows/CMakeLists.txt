@@ -129,7 +129,7 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 # dependencies here.
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin user32 wlanapi dbghelp psapi advapi32 bcrypt comctl32 crypt32 shell32 dwmapi imm32 pdh windowscodecs ole32 oleaut32
+target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin user32 dbghelp psapi advapi32 bcrypt comctl32 crypt32 shell32 dwmapi imm32 pdh windowscodecs ole32 oleaut32
   mfplat mfuuid wmcodecdspuuid strmiids d3d11 dxgi iphlpapi windowsapp winmm wtsapi32 version setupapi opus)
 # SYSTEM: the driver interface headers do not pass our warning level.
 target_include_directories(${PLUGIN_NAME} SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vigem")
@@ -177,6 +177,15 @@ foreach(encoder_target IN ITEMS ${PLUGIN_NAME} openremote_desk)
     target_compile_definitions(${encoder_target} PRIVATE OPENREMOTE_FFMPEG_SDK)
   endif()
 endforeach()
+# Delay-load mfplat.dll so Windows 10/11 N/KN editions and Server Core without
+# Media Feature Pack can still start; Foundation::Available() probes it before
+# any MF* call.
+if(MSVC)
+  foreach(mf_target IN ITEMS ${PLUGIN_NAME} openremote_desk)
+    target_link_libraries(${mf_target} PRIVATE delayimp.lib)
+    target_link_options(${mf_target} PRIVATE /DELAYLOAD:mfplat.dll)
+  endforeach()
+endif()
 add_dependencies(${PLUGIN_NAME} openremote_desk)
 
 # List of absolute paths to libraries that should be bundled with the plugin.

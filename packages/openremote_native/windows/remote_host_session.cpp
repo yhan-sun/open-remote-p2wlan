@@ -62,6 +62,7 @@ std::mutex virtual_topology;
 // The driver is shared by Windows. Retire the previous session's screens
 // before another capture can adopt or change the same driver.
 HostSession* virtual_topology_owner = nullptr;
+constexpr char kPreloadOnReconnect[] = "Reconnect to load this custom resolution on the Windows host";
 
 std::string ReadRegUtf8(HKEY root, const wchar_t* subkey, const wchar_t* value) {
   wchar_t buffer[256] = {};
@@ -1607,9 +1608,13 @@ void HostSession::ChangeDisplay(const std::string& operation, const EncodableMap
                 if (const auto fallback = FallbackScreen(L"", show_managed)) next = fallback->device;
                 else if (const auto primary = virtual_display::FindScreen(L"")) next = primary->device;
               }
-              error = !virtual_display::AnyPhysicalScreen()
-                          ? "This custom resolution is not preloaded on a headless Windows host"
-                          : "The Windows driver does not support this display mode";
+              if (!id.empty() && virtual_display::PreloadOnNextConnection(*subject, width, height)) {
+                error = kPreloadOnReconnect;
+              } else {
+                error = !virtual_display::AnyPhysicalScreen()
+                            ? "This custom resolution is not preloaded on a headless Windows host"
+                            : "The Windows driver does not support this display mode";
+              }
             } else {
               next = affected;
               if (!previous.empty()) {
@@ -1721,8 +1726,10 @@ void HostSession::CompleteDisplayChange(const std::string& id, const std::wstrin
       writer_->FrameJson({{V("kind"), V("display-applied")}, {V("id"), EncodableValue(id)},
                           {V("display"), EncodableValue(screen->id)}});
     } else {
-      writer_->FrameJson({{V("kind"), V("display-rejected")}, {V("id"), EncodableValue(id)},
-                          {V("error"), EncodableValue(problem)}});
+      EncodableMap reply{{V("kind"), V("display-rejected")}, {V("id"), EncodableValue(id)},
+                         {V("error"), EncodableValue(problem)}};
+      if (problem == kPreloadOnReconnect) reply[V("status")] = V("preload-on-reconnect");
+      writer_->FrameJson(reply);
     }
   }
   if (switch_keyframe && streamer_) {

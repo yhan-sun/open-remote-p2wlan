@@ -128,6 +128,36 @@ extension _SessionActions on _PhoneSessionPageState {
   void _clearMicrophone() {
     _micAvailable = _micOn = _micChanging = _micInstalling = false;
     _micRequest = null;
+    _micResume = null;
+  }
+
+  void _cancelMicrophone() {
+    _micResume = null;
+    if (_micOn || _micChanging) unawaited(_setMicrophone(false));
+  }
+
+  void _pauseMicrophone() {
+    if (_micResume == _MicResume.checkingPermission) {
+      // Paused again before the permission check could start capture.
+      _micRequest = null;
+      _micResume = _MicResume.ready;
+      _m.update(() => _micChanging = false);
+    } else if (_micOn) {
+      // Only a confirmed open mic may resume, never a pending user request.
+      _micResume = _MicResume.stopping;
+      unawaited(_setMicrophone(false, fromLifecycle: true));
+    } else if (_micChanging) {
+      _cancelMicrophone();
+    }
+  }
+
+  void _resumeMicrophoneIfReady() {
+    if (_micResume != _MicResume.ready || !_appForeground || _inPip) return;
+    _micResume = null;
+    if (!_micAvailable || !_canControl || _resumeRejoin || _recovery.active) {
+      return;
+    }
+    unawaited(_setMicrophone(true, fromLifecycle: true));
   }
 
   void _stopSessionMicrophone() {
@@ -137,12 +167,13 @@ extension _SessionActions on _PhoneSessionPageState {
     _clearMicrophone();
   }
 
-  Future<void> _setMicrophone(bool enabled) async {
+  Future<void> _setMicrophone(bool enabled, {bool fromLifecycle = false}) async {
     final viewer = _viewer;
     if (viewer == null ||
         (enabled && (!_micAvailable || !_canControl || _micChanging))) {
       return;
     }
+    if (!fromLifecycle) _micResume = null;
     final request = _micRequest = Object();
     _m.update(() {
       _micChanging = enabled;
@@ -152,13 +183,23 @@ extension _SessionActions on _PhoneSessionPageState {
     var waitingForHost = false;
     try {
       if (enabled && _PhoneSessionPageState._isMobileOS) {
+        if (fromLifecycle) _micResume = _MicResume.checkingPermission;
         final allowed = await _PhoneSessionPageState._sessionWindow
-            .invokeMethod<bool>('requestMicrophone');
+            .invokeMethod<bool>(
+              fromLifecycle ? 'hasMicrophonePermission' : 'requestMicrophone',
+            );
         if (!mounted ||
             viewer != _viewer ||
             !_canControl ||
             _micRequest != request) {
           return;
+        }
+        if (fromLifecycle) {
+          _micResume = null;
+          if (!_appForeground || _inPip) {
+            _micResume = _MicResume.ready;
+            return;
+          }
         }
         if (allowed != true) {
           denied("mic","viewer");
@@ -171,11 +212,13 @@ extension _SessionActions on _PhoneSessionPageState {
       await viewer.setMicrophone(enabled);
       waitingForHost = enabled;
     } on PlatformException catch (error) {
-      if (mounted && viewer == _viewer) {
+      if (mounted && viewer == _viewer && _micRequest == request) {
+        _micResume = null;
         _showError(S.of(context).reason(error.message) ?? S.of(context).operationUnavailable);
       }
     } on MissingPluginException {
-      if (mounted && viewer == _viewer) {
+      if (mounted && viewer == _viewer && _micRequest == request) {
+        _micResume = null;
         _showError(S.of(context).operationUnavailable);
       }
     } finally {
@@ -183,6 +226,7 @@ extension _SessionActions on _PhoneSessionPageState {
           mounted &&
           viewer == _viewer &&
           _micRequest == request) {
+        if (_micResume == _MicResume.checkingPermission) _micResume = null;
         _m.update(() => _micChanging = _micInstalling = false);
       }
     }

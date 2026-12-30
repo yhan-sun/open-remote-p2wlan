@@ -38,10 +38,18 @@ var (
 // missing packets itself (see gapNACK). Pion's generator only stays for its
 // SDP feedback lines.
 func newAPI(settings webrtc.SettingEngine) *webrtc.API {
+	return newAPIWithFEC(settings, nil)
+}
+
+func newAPIWithFEC(settings webrtc.SettingEngine, fec *fecReceiver) *webrtc.API {
 	// Use the same MTU for Pion and the per-track video read buffers.
 	settings.SetReceiveMTU(videoReceiveMTU)
 	engine := &webrtc.MediaEngine{}
 	registry := &interceptor.Registry{}
+	// Bind before TWCC captures its downstream RTCP writer.
+	if fec != nil {
+		registry.Add(&fec.feedback)
+	}
 	if engine.RegisterDefaultCodecs() != nil || hostio.RegisterHEVCColor(engine) != nil || webrtc.RegisterDefaultInterceptorsWithOptions(engine, registry,
 		webrtc.WithNackGeneratorOptions(nack.GeneratorInterval(nackInterval), nack.GeneratorSize(maxHighRateReorder), nack.GeneratorMaxNacksPerPacket(nackMaxPerPacket),
 			nack.GeneratorStreamsFilter(func(info *interceptor.StreamInfo) bool {
@@ -49,6 +57,6 @@ func newAPI(settings webrtc.SettingEngine) *webrtc.API {
 			}))) != nil {
 		return webrtc.NewAPI(webrtc.WithSettingEngine(settings))
 	}
-	registry.Add(repairTapFactory{})
+	registry.Add(repairTapFactory{fec: fec})
 	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(engine), webrtc.WithInterceptorRegistry(registry))
 }

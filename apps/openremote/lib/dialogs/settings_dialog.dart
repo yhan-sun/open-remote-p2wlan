@@ -271,7 +271,7 @@ class _SettingsTabContent extends StatelessWidget {
 
   Widget _general() {
     final extra = [
-      const ReceiveFolderRow(),
+      if (desktopReceivePicker) const ReceiveFolderRow(),
       if (!kIsWeb) const ExportTile(),
       if (CliInstaller.supported) const CliToolRow(),
     ];
@@ -283,7 +283,7 @@ class _SettingsTabContent extends StatelessWidget {
           MacGeneralSettings(extraRows: extra)
         else if (CloseToTray.supported)
           DesktopGeneralSettings(extraRows: extra)
-        else
+        else if (extra.isNotEmpty)
           ORListGroup(children: extra),
         const VideoSettings(),
       ],
@@ -411,6 +411,7 @@ class _SettingsTabContent extends StatelessWidget {
           ),
           if (g.loggedIn || !g.supportsLan) ORListRow(
             title: s.preferRelay,
+            subtitle: s.preferRelayHint,
             trailing: ORSwitch(
               value: g.preferRelay,
               onChanged: (v) => g.preferRelay = v,

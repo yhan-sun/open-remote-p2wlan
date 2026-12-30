@@ -229,9 +229,9 @@ class StreamStallMonitor extends ChangeNotifier {
     return active;
   }
 
-  void event(Map<String, Object?> event, {bool adjusting = false}) {
+  void event(Map<String, Object?> event, {bool adjusting = false, bool? fullScreen}) {
     final now = _elapsed();
-    _summary?.observe(event, now);
+    _summary?.observe(event, now, fullScreen: fullScreen);
     if (event['error'] == 'microphone-permission-denied' ||
         event['errorCode'] == 'microphone-permission-denied') {
       denied('mic', 'viewer');

@@ -15,16 +15,29 @@ import (
 
 func TestRateLimitsAreIsolatedByOperation(t *testing.T) {
 	b := &broker{attempts: make(map[string]map[string]int), nextWindow: time.Now().Add(time.Minute)}
-	for i := 0; i < 4096; i++ {
+	// Saturate one offender key to its per-key cap first; subsequent floods must
+	// never evict a blocked offender.
+	for range operationRateLimit("wallpaper") {
+		if !b.admit("wallpaper", "offender") {
+			t.Fatal("premature offender rejection")
+		}
+	}
+	if b.admit("wallpaper", "offender") {
+		t.Fatal("offender exceeded its per-key limit")
+	}
+	for i := 0; i < maxRateBucketEntries; i++ {
 		if !b.admit("wallpaper", fmt.Sprintf("%d", i)) {
 			t.Fatal("premature wallpaper rejection")
 		}
 	}
-	if !b.admit("wallpaper", "0") {
-		t.Error("existing wallpaper bucket denied solely due to capacity")
+	if len(b.attempts["wallpaper"]) > maxRateBucketEntries {
+		t.Fatalf("wallpaper bucket grew to %d > %d", len(b.attempts["wallpaper"]), maxRateBucketEntries)
 	}
-	if b.admit("wallpaper", "overflow") {
-		t.Error("wallpaper bucket exceeded its capacity")
+	if b.admit("wallpaper", "offender") {
+		t.Error("flood evicted a blocked offender")
+	}
+	if !b.admit("wallpaper", "legit-newcomer") {
+		t.Error("flood blocked a legitimate new key")
 	}
 	if !b.admit("credentials", "192.0.2.1") {
 		t.Error("wallpaper activity blocked account login")

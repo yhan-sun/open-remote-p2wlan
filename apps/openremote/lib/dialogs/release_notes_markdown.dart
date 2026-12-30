@@ -13,23 +13,28 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'help_feedback.dart';
 
-/// Renders basic Markdown for release notes using OpenRemote design tokens.
+/// Renders Markdown for release notes and server notifications using
+/// OpenRemote design tokens.
 ///
 /// Supports headings (`#`..`###`), unordered/ordered lists, blockquotes,
-/// horizontal rules, fenced code blocks, bold, italic, strikethrough, inline
-/// code, and `https://` links. Remote images and raw HTML are never loaded;
-/// unsupported syntax degrades to readable plain text.
+/// horizontal rules, fenced code blocks, GFM pipe tables (with column
+/// alignment), bold, italic, strikethrough, inline code, and safe links
+/// (`https://` by default, plus `http://` when [allowHttpLinks] is true).
+/// Remote images and raw HTML are never loaded; unsupported syntax degrades to
+/// readable plain text.
 class ReleaseNotesMarkdown extends StatefulWidget {
   const ReleaseNotesMarkdown({
     super.key,
     required this.data,
     this.style,
     this.onTapLink,
+    this.allowHttpLinks = false,
   });
 
   final String data;
   final TextStyle? style;
   final ValueChanged<Uri>? onTapLink;
+  final bool allowHttpLinks;
 
   @override
   State<ReleaseNotesMarkdown> createState() => _ReleaseNotesMarkdownState();
@@ -79,7 +84,7 @@ class _ReleaseNotesMarkdownState extends State<ReleaseNotesMarkdown> {
     final trimmed = widget.data.trim();
     if (trimmed.isEmpty) return const SizedBox.shrink();
 
-    final blocks = _parseBlocks(trimmed);
+    final blocks = _parseBlocks(trimmed, allowHttp: widget.allowHttpLinks);
     if (blocks.isEmpty) return const SizedBox.shrink();
 
     final c = context.or.colors;
@@ -90,6 +95,13 @@ class _ReleaseNotesMarkdownState extends State<ReleaseNotesMarkdown> {
       fontSize: (baseSize - 1).clamp(11.0, 14.0),
       color: c.textPrimary,
       height: baseStyle.height ?? 1.5,
+      fontFamilyFallback: [
+        for (final family in t.mono.fontFamilyFallback ?? const <String>[])
+          if (family != 'monospace') family,
+        ORTextStyles.fontFamily,
+        ...ORTextStyles.fontFallback,
+        'monospace',
+      ],
     );
     final inlineCodeStyle = codeStyle.copyWith(
       backgroundColor: c.isDark
@@ -234,11 +246,178 @@ class _ReleaseNotesMarkdownState extends State<ReleaseNotesMarkdown> {
       ),
       child: Text(code, style: codeStyle),
     ),
+    _TableBlock() => _buildTable(
+      block,
+      c: c,
+      baseStyle: baseStyle,
+      baseSize: baseSize,
+      inlineCodeStyle: inlineCodeStyle,
+      linkStyle: linkStyle,
+    ),
     _DividerBlock() => Padding(
       padding: const EdgeInsets.symmetric(vertical: ORSpace.xs),
       child: Container(height: 1, color: c.divider),
     ),
   };
+
+  Widget _buildTable(
+    _TableBlock block, {
+    required ORColors c,
+    required TextStyle baseStyle,
+    required double baseSize,
+    required TextStyle inlineCodeStyle,
+    required TextStyle linkStyle,
+  }) {
+    final colCount = block.alignments.length;
+    if (colCount == 0) return const SizedBox.shrink();
+
+    final cellFontSize = (baseSize - 0.5).clamp(11.5, 14.5);
+    final headerStyle = baseStyle.copyWith(
+      fontSize: cellFontSize,
+      fontWeight: FontWeight.w600,
+      color: c.textPrimary,
+      height: 1.45,
+    );
+    final bodyStyle = baseStyle.copyWith(
+      fontSize: cellFontSize,
+      height: 1.45,
+    );
+    final cellCodeStyle = inlineCodeStyle.copyWith(
+      fontSize: (cellFontSize - 1).clamp(10.5, 13.5),
+      height: 1.45,
+    );
+
+    final idealWidths = List<double>.filled(colCount, 48.0);
+    final minWidths = List<double>.filled(colCount, 48.0);
+    final weights = List<double>.filled(colCount, 4.0);
+    final minCap = colCount >= 4 ? 92.0 : 120.0;
+    for (var col = 0; col < colCount; col++) {
+      var maxUnits = _inlineMaxLineUnits(block.headers[col]);
+      for (final row in block.rows) {
+        final units = _inlineMaxLineUnits(row[col]);
+        if (units > maxUnits) maxUnits = units;
+      }
+      if (maxUnits < 3.0) maxUnits = 3.0;
+      final ideal = maxUnits * (cellFontSize * 0.62) + 20.0;
+      idealWidths[col] = ideal;
+      minWidths[col] = ideal.clamp(48.0, minCap);
+      weights[col] = maxUnits.clamp(4.0, 26.0);
+    }
+
+    final minTableWidth = minWidths.fold<double>(0, (sum, w) => sum + w);
+    final headerBg = c.isDark
+        ? Colors.white.withValues(alpha: 0.055)
+        : Colors.black.withValues(alpha: 0.035);
+
+    return Container(
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: BorderRadius.circular(ORRadius.sm),
+        border: Border.all(color: c.divider, width: 0.8),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final availableWidth = constraints.hasBoundedWidth
+              ? constraints.maxWidth
+              : minTableWidth.clamp(240.0, 640.0);
+          final needsScroll =
+              constraints.hasBoundedWidth &&
+              minTableWidth > availableWidth + 0.5;
+          final tableWidth = needsScroll ? minTableWidth : availableWidth;
+          final colWidths = _distributeTableWidths(
+            tableWidth: tableWidth,
+            minWidths: minWidths,
+            idealWidths: idealWidths,
+            weights: weights,
+          );
+          final table = Table(
+            columnWidths: {
+              for (var col = 0; col < colCount; col++)
+                col: FlexColumnWidth(colWidths[col]),
+            },
+            defaultVerticalAlignment: TableCellVerticalAlignment.top,
+            border: TableBorder.symmetric(
+              inside: BorderSide(color: c.divider, width: 0.7),
+            ),
+            children: [
+              TableRow(
+                decoration: BoxDecoration(color: headerBg),
+                children: [
+                  for (var col = 0; col < colCount; col++)
+                    _buildTableCell(
+                      block.headers[col],
+                      alignment: block.alignments[col],
+                      c: c,
+                      style: headerStyle,
+                      inlineCodeStyle: cellCodeStyle,
+                      linkStyle: linkStyle,
+                    ),
+                ],
+              ),
+              for (final row in block.rows)
+                TableRow(
+                  children: [
+                    for (var col = 0; col < colCount; col++)
+                      _buildTableCell(
+                        row[col],
+                        alignment: block.alignments[col],
+                        c: c,
+                        style: bodyStyle,
+                        inlineCodeStyle: cellCodeStyle,
+                        linkStyle: linkStyle,
+                      ),
+                  ],
+                ),
+            ],
+          );
+          if (!needsScroll) return table;
+          return SingleChildScrollView(
+            primary: false,
+            scrollDirection: Axis.horizontal,
+            child: SizedBox(width: tableWidth, child: table),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildTableCell(
+    List<_MdInline> inlines, {
+    required _TableAlign alignment,
+    required ORColors c,
+    required TextStyle style,
+    required TextStyle inlineCodeStyle,
+    required TextStyle linkStyle,
+  }) {
+    final textAlign = switch (alignment) {
+      _TableAlign.left => TextAlign.left,
+      _TableAlign.center => TextAlign.center,
+      _TableAlign.right => TextAlign.right,
+    };
+    final boxAlign = switch (alignment) {
+      _TableAlign.left => Alignment.centerLeft,
+      _TableAlign.center => Alignment.center,
+      _TableAlign.right => Alignment.centerRight,
+    };
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: ORSpace.sm,
+        vertical: ORSpace.xs + 2,
+      ),
+      child: Align(
+        alignment: boxAlign,
+        child: _buildInlineText(
+          inlines,
+          c: c,
+          style: style,
+          inlineCodeStyle: inlineCodeStyle,
+          linkStyle: linkStyle,
+          textAlign: textAlign,
+        ),
+      ),
+    );
+  }
 
   Widget _buildInlineText(
     List<_MdInline> inlines, {
@@ -246,9 +425,15 @@ class _ReleaseNotesMarkdownState extends State<ReleaseNotesMarkdown> {
     required TextStyle style,
     required TextStyle inlineCodeStyle,
     required TextStyle linkStyle,
+    TextAlign? textAlign,
   }) {
+    if (inlines.isEmpty) return const SizedBox.shrink();
     if (inlines.length == 1 && inlines.first is _TextInline) {
-      return Text((inlines.first as _TextInline).text, style: style);
+      return Text(
+        (inlines.first as _TextInline).text,
+        style: style,
+        textAlign: textAlign,
+      );
     }
     return Text.rich(
       TextSpan(
@@ -260,6 +445,7 @@ class _ReleaseNotesMarkdownState extends State<ReleaseNotesMarkdown> {
           linkStyle: linkStyle,
         ),
       ),
+      textAlign: textAlign,
     );
   }
 
@@ -383,6 +569,19 @@ final class _CodeBlock extends _MdBlock {
   final String code;
 }
 
+enum _TableAlign { left, center, right }
+
+final class _TableBlock extends _MdBlock {
+  const _TableBlock({
+    required this.alignments,
+    required this.headers,
+    required this.rows,
+  });
+  final List<_TableAlign> alignments;
+  final List<List<_MdInline>> headers;
+  final List<List<List<_MdInline>>> rows;
+}
+
 final class _DividerBlock extends _MdBlock {
   const _DividerBlock();
 }
@@ -434,6 +633,8 @@ final _headingRe = RegExp(r'^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$');
 final _quoteRe = RegExp(r'^ {0,3}>\s?(.*)$');
 final _unorderedListRe = RegExp(r'^( *)([-*+])\s+(.+)$');
 final _orderedListRe = RegExp(r'^( *)(\d+)[.)]\s+(.+)$');
+final _tableDelimiterCellRe = RegExp(r'^:?-+:?$');
+final _htmlBreakRe = RegExp(r'<br\s*/?>', caseSensitive: false);
 
 bool _startsBlock(String line) =>
     _fenceOpenRe.hasMatch(line) ||
@@ -444,7 +645,299 @@ bool _startsBlock(String line) =>
     _unorderedListRe.hasMatch(line) ||
     _orderedListRe.hasMatch(line);
 
-List<_MdBlock> _parseBlocks(String input) {
+bool _startsBlockAt(List<String> lines, int index) =>
+    _startsBlock(lines[index]) || _isTableStart(lines, index);
+
+bool _isEscapedAt(String text, int index) {
+  var backslashes = 0;
+  var i = index - 1;
+  while (i >= 0 && text.codeUnitAt(i) == 0x5C) {
+    backslashes++;
+    i--;
+  }
+  return backslashes.isOdd;
+}
+
+bool _hasUnescapedPipe(String line) {
+  var i = 0;
+  while (i < line.length) {
+    final code = line.codeUnitAt(i);
+    if (code == 0x5C && i + 1 < line.length) {
+      i += 2;
+      continue;
+    }
+    if (code == 0x60) {
+      var ticks = 0;
+      while (i + ticks < line.length && line.codeUnitAt(i + ticks) == 0x60) {
+        ticks++;
+      }
+      final close = _findClosingTicks(line, i + ticks, ticks);
+      i = close != null ? close + ticks : i + ticks;
+      continue;
+    }
+    if (code == 0x7C) return true;
+    i++;
+  }
+  return false;
+}
+
+List<String>? _splitTableRow(String line) {
+  var text = line.trim();
+  if (text.isEmpty || text == '|' || !_hasUnescapedPipe(text)) return null;
+
+  if (text.startsWith('|')) {
+    text = text.substring(1);
+  }
+  if (text.endsWith('|') && !_isEscapedAt(text, text.length - 1)) {
+    text = text.substring(0, text.length - 1);
+  }
+
+  final cells = <String>[];
+  final current = StringBuffer();
+  var i = 0;
+  while (i < text.length) {
+    final code = text.codeUnitAt(i);
+    if (code == 0x5C && i + 1 < text.length) {
+      final next = text.codeUnitAt(i + 1);
+      if (next == 0x7C) {
+        current.writeCharCode(0x7C);
+      } else {
+        current.writeCharCode(0x5C);
+        current.writeCharCode(next);
+      }
+      i += 2;
+      continue;
+    }
+    if (code == 0x60) {
+      var ticks = 0;
+      while (i + ticks < text.length && text.codeUnitAt(i + ticks) == 0x60) {
+        ticks++;
+      }
+      final close = _findClosingTicks(text, i + ticks, ticks);
+      if (close != null) {
+        current.write(text.substring(i, i + ticks));
+        var j = i + ticks;
+        while (j < close) {
+          if (text.codeUnitAt(j) == 0x5C &&
+              j + 1 < close &&
+              text.codeUnitAt(j + 1) == 0x7C) {
+            current.writeCharCode(0x7C);
+            j += 2;
+          } else {
+            current.writeCharCode(text.codeUnitAt(j));
+            j++;
+          }
+        }
+        current.write(text.substring(close, close + ticks));
+        i = close + ticks;
+        continue;
+      }
+      current.write(text.substring(i, i + ticks));
+      i += ticks;
+      continue;
+    }
+    if (code == 0x7C) {
+      cells.add(current.toString().trim());
+      current.clear();
+      i++;
+      continue;
+    }
+    current.writeCharCode(code);
+    i++;
+  }
+  cells.add(current.toString().trim());
+  return cells;
+}
+
+List<_TableAlign>? _parseTableDelimiterRow(String line) {
+  final cells = _splitTableRow(line);
+  if (cells == null || cells.isEmpty) return null;
+  final alignments = <_TableAlign>[];
+  for (final cell in cells) {
+    if (!_tableDelimiterCellRe.hasMatch(cell)) return null;
+    final left = cell.startsWith(':');
+    final right = cell.endsWith(':');
+    if (left && right) {
+      alignments.add(_TableAlign.center);
+    } else if (right) {
+      alignments.add(_TableAlign.right);
+    } else {
+      alignments.add(_TableAlign.left);
+    }
+  }
+  return alignments;
+}
+
+bool _isTableStart(List<String> lines, int index) {
+  if (index + 1 >= lines.length) return false;
+  final headerLine = lines[index];
+  final delimiterLine = lines[index + 1];
+  if (headerLine.trim().isEmpty || delimiterLine.trim().isEmpty) return false;
+  if (_startsBlock(headerLine)) return false;
+  final headerCells = _splitTableRow(headerLine);
+  if (headerCells == null || headerCells.isEmpty) return false;
+  final alignments = _parseTableDelimiterRow(delimiterLine);
+  return alignments != null && alignments.length == headerCells.length;
+}
+
+String _replaceHtmlBreaksOutsideCode(String cell) {
+  if (!cell.contains('<')) return cell;
+  final out = StringBuffer();
+  var i = 0;
+  while (i < cell.length) {
+    final code = cell.codeUnitAt(i);
+    if (code == 0x5C && i + 1 < cell.length) {
+      out.write(cell.substring(i, i + 2));
+      i += 2;
+      continue;
+    }
+    if (code == 0x60) {
+      var ticks = 0;
+      while (i + ticks < cell.length && cell.codeUnitAt(i + ticks) == 0x60) {
+        ticks++;
+      }
+      final close = _findClosingTicks(cell, i + ticks, ticks);
+      final end = close != null ? close + ticks : i + ticks;
+      out.write(cell.substring(i, end));
+      i = end;
+      continue;
+    }
+    if (code == 0x3C) {
+      final match = _htmlBreakRe.matchAsPrefix(cell, i);
+      if (match != null) {
+        out.write('\n');
+        i = match.end;
+        continue;
+      }
+    }
+    out.writeCharCode(code);
+    i++;
+  }
+  return out.toString();
+}
+
+List<_MdInline> _parseTableCellInlines(String cell, {required bool allowHttp}) =>
+    _parseInlines(_replaceHtmlBreaksOutsideCode(cell), allowHttp: allowHttp);
+
+({ _TableBlock block, int nextIndex })? _tryParseTable(
+  List<String> lines,
+  int start, {
+  required bool allowHttp,
+}) {
+  if (!_isTableStart(lines, start)) return null;
+  final headerCells = _splitTableRow(lines[start])!;
+  final alignments = _parseTableDelimiterRow(lines[start + 1])!;
+  final colCount = alignments.length;
+  final headers = [
+    for (final cell in headerCells)
+      _parseTableCellInlines(cell, allowHttp: allowHttp),
+  ];
+
+  final rows = <List<List<_MdInline>>>[];
+  var i = start + 2;
+  while (i < lines.length) {
+    final rowLine = lines[i];
+    if (rowLine.trim().isEmpty) break;
+    if (!rowLine.trimLeft().startsWith('|') && _startsBlock(rowLine)) break;
+    final rawCells = _splitTableRow(rowLine);
+    if (rawCells == null) break;
+    rows.add(
+      List<List<_MdInline>>.generate(
+        colCount,
+        (col) => col < rawCells.length
+            ? _parseTableCellInlines(rawCells[col], allowHttp: allowHttp)
+            : const [],
+      ),
+    );
+    i++;
+  }
+
+  return (
+    block: _TableBlock(alignments: alignments, headers: headers, rows: rows),
+    nextIndex: i,
+  );
+}
+
+String _inlinePlainText(List<_MdInline> inlines) {
+  final buffer = StringBuffer();
+  void visit(List<_MdInline> nodes) {
+    for (final node in nodes) {
+      switch (node) {
+        case _TextInline(:final text):
+          buffer.write(text);
+        case _CodeInline(:final code):
+          buffer.write(code);
+        case _StrongInline(:final children):
+        case _EmphasisInline(:final children):
+        case _StrikeInline(:final children):
+        case _LinkInline(:final children):
+          visit(children);
+      }
+    }
+  }
+
+  visit(inlines);
+  return buffer.toString();
+}
+
+double _visualUnits(String line) {
+  var units = 0.0;
+  for (final rune in line.runes) {
+    units += rune >= 0x2E80 ? 1.75 : 1.0;
+  }
+  return units;
+}
+
+double _inlineMaxLineUnits(List<_MdInline> inlines) {
+  final text = _inlinePlainText(inlines);
+  if (text.isEmpty) return 0;
+  var best = 0.0;
+  for (final line in text.split('\n')) {
+    final units = _visualUnits(line.trim());
+    if (units > best) best = units;
+  }
+  return best;
+}
+
+List<double> _distributeTableWidths({
+  required double tableWidth,
+  required List<double> minWidths,
+  required List<double> idealWidths,
+  required List<double> weights,
+}) {
+  final colCount = minWidths.length;
+  final widths = List<double>.of(minWidths);
+  final minSum = minWidths.fold<double>(0, (sum, w) => sum + w);
+  var extra = tableWidth - minSum;
+  if (extra <= 0.01) return widths;
+
+  // First satisfy columns that still want width up to their single-line ideal.
+  final demands = [
+    for (var i = 0; i < colCount; i++)
+      (idealWidths[i] - minWidths[i]).clamp(0.0, double.infinity),
+  ];
+  final demandSum = demands.fold<double>(0, (sum, d) => sum + d);
+  if (demandSum > 0) {
+    final grant = extra < demandSum ? extra : demandSum;
+    for (var i = 0; i < colCount; i++) {
+      widths[i] += grant * (demands[i] / demandSum);
+    }
+    extra -= grant;
+  }
+
+  // Distribute any remaining space proportionally by column weights.
+  if (extra > 0.01) {
+    final weightSum = weights.fold<double>(0, (sum, w) => sum + w);
+    if (weightSum > 0) {
+      for (var i = 0; i < colCount; i++) {
+        widths[i] += extra * (weights[i] / weightSum);
+      }
+    }
+  }
+  return widths;
+}
+
+List<_MdBlock> _parseBlocks(String input, {required bool allowHttp}) {
   final lines = input.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
   final blocks = <_MdBlock>[];
   var i = 0;
@@ -482,7 +975,12 @@ List<_MdBlock> _parseBlocks(String input) {
     final headingMatch = _headingRe.firstMatch(line);
     if (headingMatch != null) {
       final level = headingMatch.group(1)!.length.clamp(1, 3);
-      blocks.add(_HeadingBlock(level, _parseInlines(headingMatch.group(2)!)));
+      blocks.add(
+        _HeadingBlock(
+          level,
+          _parseInlines(headingMatch.group(2)!, allowHttp: allowHttp),
+        ),
+      );
       i++;
       continue;
     }
@@ -496,7 +994,11 @@ List<_MdBlock> _parseBlocks(String input) {
         quoteLines.add(match.group(1)!);
         i++;
       }
-      blocks.add(_QuoteBlock(_parseInlines(quoteLines.join('\n').trim())));
+      blocks.add(
+        _QuoteBlock(
+          _parseInlines(quoteLines.join('\n').trim(), allowHttp: allowHttp),
+        ),
+      );
       continue;
     }
 
@@ -508,7 +1010,7 @@ List<_MdBlock> _parseBlocks(String input) {
       i++;
       while (i < lines.length &&
           lines[i].trim().isNotEmpty &&
-          !_startsBlock(lines[i]) &&
+          !_startsBlockAt(lines, i) &&
           _leadingSpaces(lines[i]) > leading) {
         itemLines.add(lines[i].trim());
         i++;
@@ -517,7 +1019,7 @@ List<_MdBlock> _parseBlocks(String input) {
         _ListItemBlock(
           indent: indent,
           marker: indent == 0 ? '•' : '◦',
-          inlines: _parseInlines(itemLines.join('\n')),
+          inlines: _parseInlines(itemLines.join('\n'), allowHttp: allowHttp),
         ),
       );
       continue;
@@ -531,7 +1033,7 @@ List<_MdBlock> _parseBlocks(String input) {
       i++;
       while (i < lines.length &&
           lines[i].trim().isNotEmpty &&
-          !_startsBlock(lines[i]) &&
+          !_startsBlockAt(lines, i) &&
           _leadingSpaces(lines[i]) > leading) {
         itemLines.add(lines[i].trim());
         i++;
@@ -540,21 +1042,32 @@ List<_MdBlock> _parseBlocks(String input) {
         _ListItemBlock(
           indent: indent,
           marker: '${olMatch.group(2)!}.',
-          inlines: _parseInlines(itemLines.join('\n')),
+          inlines: _parseInlines(itemLines.join('\n'), allowHttp: allowHttp),
         ),
       );
+      continue;
+    }
+
+    final table = _tryParseTable(lines, i, allowHttp: allowHttp);
+    if (table != null) {
+      blocks.add(table.block);
+      i = table.nextIndex;
       continue;
     }
 
     final paraLines = <String>[];
     while (i < lines.length &&
         lines[i].trim().isNotEmpty &&
-        !_startsBlock(lines[i])) {
+        !_startsBlockAt(lines, i)) {
       paraLines.add(lines[i].trimRight());
       i++;
     }
     if (paraLines.isNotEmpty) {
-      blocks.add(_ParagraphBlock(_parseInlines(paraLines.join('\n'))));
+      blocks.add(
+        _ParagraphBlock(
+          _parseInlines(paraLines.join('\n'), allowHttp: allowHttp),
+        ),
+      );
     }
   }
 
@@ -583,20 +1096,24 @@ bool _isEscapable(int codeUnit) =>
 bool _isWhitespace(int codeUnit) =>
     codeUnit == 0x20 || codeUnit == 0x09 || codeUnit == 0x0A || codeUnit == 0x0D;
 
-Uri? _parseSafeHttpsUri(String raw) {
+Uri? _parseSafeUri(String raw, {required bool allowHttp}) {
   var trimmed = raw.trim();
   if (trimmed.startsWith('<') && trimmed.endsWith('>') && trimmed.length > 2) {
     trimmed = trimmed.substring(1, trimmed.length - 1).trim();
   }
   final uri = Uri.tryParse(trimmed);
-  if (uri == null || uri.scheme.toLowerCase() != 'https' || uri.host.isEmpty) {
-    return null;
-  }
-  return uri;
+  if (uri == null || uri.host.isEmpty) return null;
+  final scheme = uri.scheme.toLowerCase();
+  if (scheme == 'https' || (allowHttp && scheme == 'http')) return uri;
+  return null;
 }
 
 /// Parses inline Markdown spans with a recursion bound for safety.
-List<_MdInline> _parseInlines(String text, {int depth = 0}) {
+List<_MdInline> _parseInlines(
+  String text, {
+  int depth = 0,
+  bool allowHttp = false,
+}) {
   if (text.isEmpty) return const [];
   if (depth > 4) return [_TextInline(text)];
 
@@ -666,8 +1183,12 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
     if (code == 0x5B) {
       final parsed = _tryParseBracketLink(text, i);
       if (parsed != null) {
-        final uri = _parseSafeHttpsUri(parsed.url);
-        final children = _parseInlines(parsed.label, depth: depth + 1);
+        final uri = _parseSafeUri(parsed.url, allowHttp: allowHttp);
+        final children = _parseInlines(
+          parsed.label,
+          depth: depth + 1,
+          allowHttp: allowHttp,
+        );
         if (uri != null && children.isNotEmpty) {
           flush();
           nodes.add(_LinkInline(children, uri));
@@ -680,12 +1201,15 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
       }
     }
 
-    // Bare https:// URL.
-    if (text.startsWith('https://', i) &&
+    // Bare https:// (or http:// when allowed) URL.
+    final barePrefix = text.startsWith('https://', i)
+        ? 'https://'
+        : (allowHttp && text.startsWith('http://', i) ? 'http://' : null);
+    if (barePrefix != null &&
         (i == 0 || !_isAsciiWord(text.codeUnitAt(i - 1)))) {
-      final bare = _scanBareHttpsUrl(text, i);
+      final bare = _scanBareUrl(text, i, barePrefix);
       if (bare != null) {
-        final uri = _parseSafeHttpsUri(bare);
+        final uri = _parseSafeUri(bare, allowHttp: allowHttp);
         if (uri != null) {
           flush();
           nodes.add(_LinkInline([_TextInline(bare)], uri));
@@ -703,7 +1227,11 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
         nodes.add(
           _StrongInline([
             _EmphasisInline(
-              _parseInlines(text.substring(i + 3, end), depth: depth + 1),
+              _parseInlines(
+                text.substring(i + 3, end),
+                depth: depth + 1,
+                allowHttp: allowHttp,
+              ),
             ),
           ]),
         );
@@ -719,7 +1247,11 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
         flush();
         nodes.add(
           _StrongInline(
-            _parseInlines(text.substring(i + 2, end), depth: depth + 1),
+            _parseInlines(
+              text.substring(i + 2, end),
+              depth: depth + 1,
+              allowHttp: allowHttp,
+            ),
           ),
         );
         i = end + 2;
@@ -738,7 +1270,11 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
         flush();
         nodes.add(
           _StrongInline(
-            _parseInlines(text.substring(i + 2, end), depth: depth + 1),
+            _parseInlines(
+              text.substring(i + 2, end),
+              depth: depth + 1,
+              allowHttp: allowHttp,
+            ),
           ),
         );
         i = end + 2;
@@ -753,7 +1289,11 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
         flush();
         nodes.add(
           _StrikeInline(
-            _parseInlines(text.substring(i + 2, end), depth: depth + 1),
+            _parseInlines(
+              text.substring(i + 2, end),
+              depth: depth + 1,
+              allowHttp: allowHttp,
+            ),
           ),
         );
         i = end + 2;
@@ -768,7 +1308,11 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
         flush();
         nodes.add(
           _EmphasisInline(
-            _parseInlines(text.substring(i + 1, end), depth: depth + 1),
+            _parseInlines(
+              text.substring(i + 1, end),
+              depth: depth + 1,
+              allowHttp: allowHttp,
+            ),
           ),
         );
         i = end + 1;
@@ -788,7 +1332,11 @@ List<_MdInline> _parseInlines(String text, {int depth = 0}) {
         flush();
         nodes.add(
           _EmphasisInline(
-            _parseInlines(text.substring(i + 1, end), depth: depth + 1),
+            _parseInlines(
+              text.substring(i + 1, end),
+              depth: depth + 1,
+              allowHttp: allowHttp,
+            ),
           ),
         );
         i = end + 1;
@@ -945,7 +1493,7 @@ int? _findClosingDelimiter(
   );
 }
 
-String? _scanBareHttpsUrl(String text, int start) {
+String? _scanBareUrl(String text, int start, String prefix) {
   const stopChars = ' \t\r\n<>[]"\'，。；！？）】》';
   var end = start;
   while (end < text.length && !stopChars.contains(text[end])) {
@@ -968,5 +1516,5 @@ String? _scanBareHttpsUrl(String text, int start) {
     }
     break;
   }
-  return candidate.length > 'https://'.length ? candidate : null;
+  return candidate.length > prefix.length ? candidate : null;
 }

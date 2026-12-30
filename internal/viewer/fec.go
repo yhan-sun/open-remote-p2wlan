@@ -8,6 +8,8 @@ package viewer
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/pepedd864/open-remote/internal/hostio"
 	"github.com/pion/rtp"
@@ -39,21 +41,46 @@ type fecParityGroup struct {
 	xorBuf  []byte
 }
 
-type fecStreamReceiver struct {
-	latest  int64
-	ssrc    uint32
-	ring    [fecRingSize]fecMediaCopy
-	pending []fecParityGroup
-	out     chan *rtp.Packet
+type fecRSBlock struct {
+	base        int64
+	end         int64
+	ssrc        uint32
+	baseSeq     uint16
+	k           int
+	m           int
+	maxPayload  int
+	shardLen    int
+	parities    [hostio.RSMaxParity][]byte
+	parityCount int
 }
 
-// fecReceiver reconstructs missing video RTP packets from "fec-v1" XOR parity
-// messages and injects recovered packets immediately (0 ms NACK wait) into
-// receiveVideoFrames. Shared by all native Go viewers (macOS/Windows/Android/iOS);
-// completely inert when connected to legacy hosts that do not open "fec-v1".
+type fecStreamReceiver struct {
+	latest    int64
+	ssrc      uint32
+	ring      [fecRingSize]fecMediaCopy
+	pending   []fecParityGroup
+	rsPending []fecRSBlock
+	out       chan *rtp.Packet
+}
+
+// fecReceiver reconstructs missing video RTP packets from either RTP-carried
+// Reed-Solomon v2 blocks or legacy "fec-v1" XOR1 parity messages and injects
+// recovered packets immediately (0 ms NACK wait) into receiveVideoFrames.
+// Shared by all native Go viewers (macOS/Windows/Android/iOS); completely inert
+// when connected to legacy hosts without FEC.
 type fecReceiver struct {
-	mu      sync.Mutex
-	streams map[uint32]*fecStreamReceiver
+	feedback feedbackRoutes
+	mu       sync.Mutex
+	streams  map[uint32]*fecStreamReceiver
+	lastRSNs atomic.Int64
+}
+
+func (r *fecReceiver) rsActive(now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	ns := r.lastRSNs.Load()
+	return ns > 0 && now.Sub(time.Unix(0, ns)) < 2*time.Second
 }
 
 var viewerFECs sync.Map // map[*webrtc.PeerConnection]*fecReceiver
@@ -111,10 +138,14 @@ func (r *fecReceiver) onMedia(pkt *rtp.Packet) {
 }
 
 func (r *fecReceiver) onFEC(raw []byte) {
-	if r == nil || len(raw) <= hostio.FECHeaderLen {
+	if r == nil || len(raw) == 0 {
 		return
 	}
-	if raw[0] != hostio.FECVersion {
+	if raw[0] == hostio.FECVersionRS {
+		r.onFECRS(raw)
+		return
+	}
+	if len(raw) <= hostio.FECHeaderLen || raw[0] != hostio.FECVersion {
 		return
 	}
 	count := int(raw[1])
@@ -146,6 +177,132 @@ func (r *fecReceiver) onFEC(raw []byte) {
 		if len(st.pending) > fecMaxPending {
 			st.pending[0] = fecParityGroup{}
 			st.pending = st.pending[1:]
+		}
+	}
+	out := st.out
+	r.mu.Unlock()
+
+	if out != nil {
+		for _, rec := range recovered {
+			select {
+			case out <- rec:
+			default:
+			}
+		}
+	}
+}
+
+func (r *fecReceiver) onFECRS(raw []byte) {
+	if len(raw) <= hostio.FECRSHeaderLen+hostio.FECRSMetaLen {
+		return
+	}
+	k := int(raw[1])
+	m := int(raw[2])
+	pIdx := int(raw[3])
+	if k <= 0 || k > hostio.RSMaxData || m <= 0 || m > hostio.RSMaxParity || pIdx < 0 || pIdx >= m {
+		return
+	}
+	baseSeq := binary.BigEndian.Uint16(raw[4:6])
+	ssrc := binary.BigEndian.Uint32(raw[6:10])
+	maxPayload := int(binary.BigEndian.Uint16(raw[10:12]))
+	shardLen := hostio.FECRSMetaLen + maxPayload
+	if maxPayload <= 0 || maxPayload > videoReceiveMTU || len(raw) != hostio.FECRSHeaderLen+shardLen {
+		return
+	}
+	parityPayload := raw[hostio.FECRSHeaderLen:]
+	r.lastRSNs.Store(time.Now().UnixNano())
+
+	r.mu.Lock()
+	st := r.getOrCreateLocked(ssrc)
+	base := st.sequence(baseSeq)
+	end := base + int64(k-1)
+	if st.obsolete(end) {
+		r.mu.Unlock()
+		return
+	}
+	missing := st.countMissingRS(baseSeq, k)
+	if missing == 0 {
+		// Block already complete; remove any stale pending entry and skip copying.
+		st.dropRSBlock(base, k)
+		r.mu.Unlock()
+		return
+	}
+
+	var recovered []*rtp.Packet
+	// Fast path: 1 missing packet in block can be recovered immediately from
+	// this single borrowed parity shard without touching rsPending.
+	if missing == 1 {
+		var tmp fecRSBlock
+		tmp.base, tmp.end, tmp.ssrc, tmp.baseSeq = base, end, ssrc, baseSeq
+		tmp.k, tmp.m, tmp.maxPayload, tmp.shardLen = k, m, maxPayload, shardLen
+		tmp.parities[pIdx] = parityPayload
+		tmp.parityCount = 1
+		if pkts, state := st.evaluateRS(&tmp); state == fecRecovered {
+			for _, pkt := range pkts {
+				st.store(pkt)
+				recovered = append(recovered, pkt)
+			}
+			st.dropRSBlock(base, k)
+			recovered = append(recovered, st.tryRecoverPending()...)
+		}
+		out := st.out
+		r.mu.Unlock()
+		if out != nil {
+			for _, rec := range recovered {
+				select {
+				case out <- rec:
+				default:
+				}
+			}
+		}
+		return
+	}
+
+	// Find or create pending RS block.
+	idx := -1
+	for i := range st.rsPending {
+		b := &st.rsPending[i]
+		if b.base == base && b.k == k && b.m == m && b.shardLen == shardLen {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		st.rsPending = append(st.rsPending, fecRSBlock{
+			base:       base,
+			end:        end,
+			ssrc:       ssrc,
+			baseSeq:    baseSeq,
+			k:          k,
+			m:          m,
+			maxPayload: maxPayload,
+			shardLen:   shardLen,
+		})
+		if len(st.rsPending) > fecMaxPending {
+			st.rsPending[0] = fecRSBlock{}
+			st.rsPending = st.rsPending[1:]
+		}
+		idx = len(st.rsPending) - 1
+	}
+	b := &st.rsPending[idx]
+	if b.parities[pIdx] == nil {
+		b.parities[pIdx] = append([]byte(nil), parityPayload...)
+		b.parityCount++
+	}
+	if b.parityCount >= missing {
+		if pkts, state := st.evaluateRS(b); state == fecRecovered {
+			for _, pkt := range pkts {
+				st.store(pkt)
+				recovered = append(recovered, pkt)
+			}
+			st.rsPending[idx] = st.rsPending[len(st.rsPending)-1]
+			st.rsPending[len(st.rsPending)-1] = fecRSBlock{}
+			st.rsPending = st.rsPending[:len(st.rsPending)-1]
+			recovered = append(recovered, st.tryRecoverPending()...)
+		} else if state != fecNeedMore {
+			st.rsPending[idx] = st.rsPending[len(st.rsPending)-1]
+			st.rsPending[len(st.rsPending)-1] = fecRSBlock{}
+			st.rsPending = st.rsPending[:len(st.rsPending)-1]
 		}
 	}
 	out := st.out
@@ -219,6 +376,99 @@ func (st *fecStreamReceiver) lookup(seq uint16) *fecMediaCopy {
 		return slot
 	}
 	return nil
+}
+
+func (st *fecStreamReceiver) countMissingRS(baseSeq uint16, k int) int {
+	missing := 0
+	for i := 0; i < k; i++ {
+		if st.lookup(baseSeq+uint16(i)) == nil {
+			missing++
+		}
+	}
+	return missing
+}
+
+func (st *fecStreamReceiver) dropRSBlock(base int64, k int) {
+	keep := st.rsPending[:0]
+	for _, b := range st.rsPending {
+		if b.base == base && b.k == k {
+			continue
+		}
+		keep = append(keep, b)
+	}
+	clear(st.rsPending[len(keep):])
+	st.rsPending = keep
+}
+
+func (st *fecStreamReceiver) evaluateRS(b *fecRSBlock) ([]*rtp.Packet, fecEvalState) {
+	if st.obsolete(b.end) {
+		return nil, fecInvalid
+	}
+	var data [hostio.RSMaxData][]byte
+	missing := 0
+	for i := 0; i < b.k; i++ {
+		m := st.lookup(b.baseSeq + uint16(i))
+		if m == nil {
+			missing++
+			continue
+		}
+		if len(m.payload) > b.maxPayload {
+			return nil, fecInvalid
+		}
+		shard := make([]byte, hostio.FECRSMetaLen+len(m.payload))
+		binary.BigEndian.PutUint32(shard[0:4], m.ts)
+		binary.BigEndian.PutUint16(shard[4:6], uint16(len(m.payload)))
+		mpt := m.pt & 0x7F
+		if m.marker {
+			mpt |= 0x80
+		}
+		shard[6] = mpt
+		copy(shard[hostio.FECRSMetaLen:], m.payload)
+		data[i] = shard
+	}
+	if missing == 0 {
+		return nil, fecComplete
+	}
+	if b.parityCount < missing {
+		return nil, fecNeedMore
+	}
+	var pIdx [hostio.RSMaxParity]int
+	var pData [hostio.RSMaxParity][]byte
+	np := 0
+	for p := 0; p < b.m; p++ {
+		if b.parities[p] != nil {
+			pIdx[np] = p
+			pData[np] = b.parities[p]
+			np++
+		}
+	}
+	mIdx, recShards, ok := hostio.RSReconstruct(data[:b.k], pIdx[:np], pData[:np], b.shardLen)
+	if !ok || len(mIdx) != len(recShards) {
+		return nil, fecInvalid
+	}
+	pkts := make([]*rtp.Packet, 0, len(mIdx))
+	for i, d := range mIdx {
+		shard := recShards[i]
+		ts := binary.BigEndian.Uint32(shard[0:4])
+		plen := int(binary.BigEndian.Uint16(shard[4:6]))
+		mpt := shard[6]
+		if plen <= 0 || plen > b.maxPayload || hostio.FECRSMetaLen+plen > len(shard) {
+			return nil, fecInvalid
+		}
+		payload := append([]byte(nil), shard[hostio.FECRSMetaLen:hostio.FECRSMetaLen+plen]...)
+		pkts = append(pkts, &rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				Marker:         mpt&0x80 != 0,
+				PayloadType:    mpt & 0x7F,
+				SequenceNumber: b.baseSeq + uint16(d),
+				Timestamp:      ts,
+				SSRC:           b.ssrc,
+			},
+			Payload: payload,
+		})
+	}
+	return pkts, fecRecovered
 }
 
 func (st *fecStreamReceiver) evaluate(g fecParityGroup) (*rtp.Packet, fecEvalState) {
@@ -295,6 +545,12 @@ func (st *fecStreamReceiver) mayComplete(seq uint16) bool {
 			return true
 		}
 	}
+	for i := range st.rsPending {
+		b := &st.rsPending[i]
+		if st.obsolete(b.end) || int(seq-b.baseSeq) < b.k {
+			return true
+		}
+	}
 	return false
 }
 
@@ -316,6 +572,25 @@ func (st *fecStreamReceiver) tryRecoverPending() []*rtp.Packet {
 		}
 		clear(st.pending[len(keep):])
 		st.pending = keep
+
+		keepRS := st.rsPending[:0]
+		for i := range st.rsPending {
+			b := st.rsPending[i]
+			pkts, state := st.evaluateRS(&b)
+			switch state {
+			case fecRecovered:
+				for _, pkt := range pkts {
+					st.store(pkt)
+					all = append(all, pkt)
+				}
+				progressed = true
+			case fecNeedMore:
+				keepRS = append(keepRS, b)
+			}
+		}
+		clear(st.rsPending[len(keepRS):])
+		st.rsPending = keepRS
+
 		if !progressed {
 			break
 		}

@@ -10,6 +10,16 @@
 
 namespace openremote_native {
 
+// Give a detailed picture a second, finite refinement window after the
+// initial burst. Only use half of the following ticks. Avoid extra work
+// when the video budget is very tight or already generous for the raster.
+inline constexpr int kSettleFrames = 6;
+inline bool RefineIdlePicture(int idle, int width, int height, int fps, int bitrate) {
+  if (idle <= kSettleFrames || idle > 3 * kSettleFrames || idle % 2 != 0 || fps < 48) return false;
+  const long long pixels_per_second = static_cast<long long>(width) * height * fps;
+  return 40LL * bitrate >= pixels_per_second && 100LL * bitrate < 7 * pixels_per_second;
+}
+
 struct CaptureBackendPlan {
   bool try_dxgi_first = true;
   bool allow_wgc_fallback = false;

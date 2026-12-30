@@ -5,6 +5,7 @@
 
 #include "remote_display.h"
 
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -15,6 +16,10 @@
 
 namespace openremote_native::virtual_display {
 namespace {
+
+// Accessed under the host topology lock. Extra timings only expand the
+// driver's choices on the next cold start. They never select a desktop mode.
+std::vector<std::pair<int, int>> headless_extra_modes;
 
 bool SameAdapter(LUID a, LUID b) { return a.HighPart == b.HighPart && a.LowPart == b.LowPart; }
 
@@ -42,11 +47,21 @@ DisplayTargets Targets(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths) {
   return targets;
 }
 
-bool Apply(Configuration& config) {
-  if (config.paths.empty()) return false;
-  return ::SetDisplayConfig(static_cast<UINT32>(config.paths.size()), config.paths.data(),
-                            static_cast<UINT32>(config.modes.size()), config.modes.data(),
-                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) == ERROR_SUCCESS;
+// Display APIs return the error directly. Keep the operation and counts,
+// never a monitor path or the journal name (which contains the exe path).
+bool DisplayFailed(or_log::Change stage, LONG code, int64_t paths, int64_t modes) {
+  or_log::Observe(stage, code, paths, modes);
+  return false;
+}
+
+bool Apply(Configuration& config, or_log::Change stage = or_log::Change::DisplayApplyFailed) {
+  const auto paths = static_cast<UINT32>(config.paths.size());
+  const auto modes = static_cast<UINT32>(config.modes.size());
+  if (!paths) return DisplayFailed(or_log::Change::DisplayEmptyFailed, 0, paths, modes);
+  const LONG result = ::SetDisplayConfig(paths, config.paths.data(), modes, config.modes.data(),
+                                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+  if (result != ERROR_SUCCESS) return DisplayFailed(stage, result, paths, modes);
+  return true;
 }
 
 std::optional<Screen> Attach(const std::vector<DISPLAYCONFIG_PATH_INFO>& possible, int width, int height,
@@ -93,7 +108,7 @@ std::optional<Screen> Attach(const std::vector<DISPLAYCONFIG_PATH_INFO>& possibl
       if (auto screen = FindManagedScreen(device)) return screen;
       ::Sleep(75);
     }
-    Apply(active);
+    Apply(active, or_log::Change::DisplayRollbackFailed);
     if (only_if_idle) return std::nullopt;
   }
   return std::nullopt;
@@ -217,13 +232,41 @@ bool SetPrimary(const std::wstring& device) {
   return false;
 }
 
+bool PreloadOnNextConnection(const Screen& screen, int width, int height) {
+  if (!screen.managed || !ValidSize(width, height) || AnyPhysicalScreen()) return false;
+  const auto screens = Screens();
+  if (screens.size() != 1 || screens.front().device != screen.device) return false;
+  // Reject a failed switch to an already advertised mode normally. A new
+  // timing would not help with a refresh-rate or driver error.
+  DEVMODEW mode{};
+  mode.dmSize = sizeof(mode);
+  for (DWORD i = 0; ; ++i) {
+    if (!::EnumDisplaySettingsW(screen.device.c_str(), i, &mode)) {
+      if (i == 0) return false;
+      break;
+    }
+    if (mode.dmPelsWidth == static_cast<DWORD>(width) && mode.dmPelsHeight == static_cast<DWORD>(height)) {
+      return false;
+    }
+    mode.dmSize = sizeof(mode);
+  }
+  const auto size = std::make_pair(width, height);
+  auto found = std::find(headless_extra_modes.begin(), headless_extra_modes.end(), size);
+  if (found != headless_extra_modes.end()) headless_extra_modes.erase(found);
+  headless_extra_modes.insert(headless_extra_modes.begin(), size);
+  // Each extra mode costs two entries in MttVDD's 100-entry table.
+  if (headless_extra_modes.size() > 4) headless_extra_modes.pop_back();
+  return true;
+}
+
 std::optional<Screen> OpenScreen(int width, int height, bool provision_headless, std::string* error) {
   if (!Installed() || !ValidSize(width, height)) return std::nullopt;
   auto available = Available();
   const bool provision = available.empty();
   if (provision) {
     const auto started = ::GetTickCount64();
-    if (!Request(true, width, height, error, 4)) return std::nullopt;
+    if (!Request(true, width, height, error, 4,
+                 provision_headless ? headless_extra_modes : std::vector<std::pair<int, int>>{})) return std::nullopt;
     const auto enabled = ::GetTickCount64();
     IdleDisplayOutputs idle_outputs;
     int last_owned_active = -1;
@@ -557,7 +600,7 @@ std::optional<Screen> ReloadManagedScreens(const std::vector<ManagedSpec>& specs
       }
       if (kept.size() == specs.size()) {
         config.paths = std::move(kept);
-        Apply(config);
+        Apply(config, or_log::Change::DisplayTrimFailed);
         ::Sleep(200);
         active = ManagedScreens();
       }
@@ -803,8 +846,10 @@ bool RestoreDesktop(Desktop& saved, const std::function<bool()>& close_managed) 
           return SameTarget(path.targetInfo, old.targetInfo);
         })) return false;
   }
-  if (::SetDisplayConfig(saved.count, saved.paths, saved.mode_count, saved.modes,
-                         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG) != ERROR_SUCCESS) return false;
+  const LONG result = ::SetDisplayConfig(saved.count, saved.paths, saved.mode_count, saved.modes,
+                                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+  if (result != ERROR_SUCCESS)
+    return DisplayFailed(or_log::Change::DisplayRestoreFailed, result, saved.count, saved.mode_count);
   for (int n = 0; n < 12; ++n) {
     if (MatchesDesktop(saved, Query(QDC_ONLY_ACTIVE_PATHS), true)) return true;
     ::Sleep(100);
@@ -817,9 +862,15 @@ bool RestoreDesktop(Desktop& saved, const std::function<bool()>& close_managed) 
 bool SaveDesktop() {
   const auto name = JournalName();
   bool queried = false;
-  const auto active = Query(QDC_ONLY_ACTIVE_PATHS, &queried);
-  if (!queried || name.empty() || active.paths.size() > 32 || active.modes.size() > 64 ||
-      (active.paths.empty() && !Screens().empty())) return false;
+  LONG error = ERROR_SUCCESS;
+  const auto active = Query(QDC_ONLY_ACTIVE_PATHS, &queried, &error);
+  if (!queried) return DisplayFailed(or_log::Change::SnapshotQueryFailed, error, -1, -1);
+  const auto fail = [&](or_log::Change stage, LONG code = 0) {
+    return DisplayFailed(stage, code, active.paths.size(), active.modes.size());
+  };
+  if (name.empty()) return fail(or_log::Change::SnapshotNameFailed);
+  if (active.paths.size() > 32 || active.modes.size() > 64) return fail(or_log::Change::SnapshotCapacityFailed);
+  if (active.paths.empty() && !Screens().empty()) return fail(or_log::Change::SnapshotEmptyFailed);
   Desktop saved{};
   saved.count = static_cast<UINT32>(active.paths.size());
   saved.mode_count = static_cast<UINT32>(active.modes.size());
@@ -828,15 +879,16 @@ bool SaveDesktop() {
   DisplayOwnership ownership;
   for (UINT32 i = 0; i < saved.count; ++i) {
     const auto& path = saved.paths[i];
-    if (path.sourceInfo.modeInfoIdx >= saved.mode_count) return false;
+    if (path.sourceInfo.modeInfoIdx >= saved.mode_count) return fail(or_log::Change::SnapshotSourceFailed);
     saved.dpi[i] = Scales(SourceName(path.sourceInfo)).current;
     saved.managed[i] = ownership.Owns(path) ? 1 : 0;
     const auto monitor = MonitorPath(path.targetInfo);
-    if (monitor.size() >= 128) return false;
+    if (monitor.size() >= 128) return fail(or_log::Change::SnapshotMonitorFailed);
     std::copy(monitor.begin(), monitor.end(), saved.monitor[i]);
   }
-  return ::RegSetKeyValueW(HKEY_CURRENT_USER, kDesktopKey, name.c_str(), REG_BINARY, &saved,
-                           sizeof(saved)) == ERROR_SUCCESS;
+  const LONG result = ::RegSetKeyValueW(HKEY_CURRENT_USER, kDesktopKey, name.c_str(), REG_BINARY, &saved, sizeof(saved));
+  if (result != ERROR_SUCCESS) return fail(or_log::Change::SnapshotWriteFailed, result);
+  return true;
 }
 
 bool RecoverDesktop(const std::function<bool()>& close_managed) {

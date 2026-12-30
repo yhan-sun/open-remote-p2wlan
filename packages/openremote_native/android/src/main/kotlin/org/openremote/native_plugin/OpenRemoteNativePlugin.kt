@@ -33,6 +33,7 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
     private val blurBackdrop = RemoteBlurBackdrop()
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        OpenRemoteViewerCore.init(binding.applicationContext)
         MainThreadWatchdog.start(binding.applicationContext)
         activityManager = binding.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         channel = MethodChannel(binding.binaryMessenger, "openremote_native").also {

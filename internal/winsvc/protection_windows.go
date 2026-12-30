@@ -123,7 +123,9 @@ func serviceImage(source, origin string) (string, error) {
 	files := []string{"open-remote.exe", desktopHelperExecutable}
 	for _, group := range [][]string{
 		{"ffmpeg/avutil-60.dll", "ffmpeg/avcodec-62.dll"},
-		{"msvcp140.dll"}, {"msvcp140_1.dll"}, {"msvcp140_2.dll"}, {"vcruntime140.dll"}, {"vcruntime140_1.dll"},
+		{"msvcp140.dll"}, {"msvcp140_1.dll"}, {"msvcp140_2.dll"},
+		{"msvcp140_atomic_wait.dll"}, {"msvcp140_codecvt_ids.dll"},
+		{"vcruntime140.dll"}, {"vcruntime140_1.dll"}, {"concrt140.dll"},
 	} {
 		if _, err := os.Lstat(filepath.Join(dir, group[0])); !os.IsNotExist(err) {
 			files = append(files, group...)

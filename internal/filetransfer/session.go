@@ -538,7 +538,13 @@ func RunFilesClient(ctx context.Context, cfg SessionConfig, in io.Reader, out io
 				return
 			}
 			if cmd.RelayOnly && !accepted.RelayOnly {
+				stopSetup()
 				emit(ClientEvent{Kind: "state", State: "failed", Error: "信令服务器不支持指定安全中转"})
+				return
+			}
+			if accepted.RelayOnly && !sigproto.HasTURN(accepted.ICEServers) {
+				stopSetup()
+				emit(ClientEvent{Kind: "state", State: "failed", Error: "服务器未配置可用的 TURN 中转"})
 				return
 			}
 			emit(ClientEvent{Kind: "state", State: "negotiating"})

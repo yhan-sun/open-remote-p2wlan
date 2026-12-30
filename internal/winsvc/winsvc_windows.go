@@ -535,6 +535,10 @@ func serve(ctx context.Context, ready chan struct{}) error {
 	defer func() { windows.CloseHandle(pipe) }()
 	b.tasks.Add(1)
 	go func() { defer b.tasks.Done(); legacyNotice(ctx, expected) }()
+	if LoginListener != nil {
+		b.tasks.Add(1)
+		go func() { defer b.tasks.Done(); LoginListener(ctx) }()
+	}
 	if ready != nil {
 		close(ready)
 	}

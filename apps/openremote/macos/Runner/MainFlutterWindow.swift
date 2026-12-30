@@ -25,7 +25,7 @@ class MainFlutterWindow: NSWindow {
     // Always open at this size rather than a restored one.
     self.isRestorable = false
 
-    (NSApp.delegate as? AppDelegate)?.attach(to: flutterViewController)
+    (NSApp.delegate as? AppDelegate)?.attach(to: flutterViewController, window: self)
     RegisterGeneratedPlugins(registry: flutterViewController)
     OpenRemoteNativePlugin.bind(controller: flutterViewController)
     // Remote sessions, file transfers, terminals and notifications open in
@@ -36,5 +36,9 @@ class MainFlutterWindow: NSWindow {
     }
 
     super.awakeFromNib()
+
+    // The nib starts hidden. Flutter normally starts Dart from viewWillAppear,
+    // which a login item might not reach for the entire desktop session.
+    _ = flutterViewController.engine.run(withEntrypoint: nil)
   }
 }

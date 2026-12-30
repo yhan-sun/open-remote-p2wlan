@@ -105,11 +105,12 @@ Future<void> openRemoteSession(
   final phone = context.or.metrics.isMobileLayout;
   final remote = remoteTargetFor(g, device, view: view, launchApp: launchApp);
   if (remote == null && (g.connected || g.supportsLan)) {
+    final s = S.of(context);
     showOUToast(
       context,
-      g.lanOnly(device.id)
-          ? S.of(context).lanFailure
-          : S.of(context).remoteFailed,
+      !ORRemote.viewerSupported
+          ? s.webViewerUnsupported
+          : (g.lanOnly(device.id) ? s.lanFailure : s.remoteFailed),
     );
     return;
   }
@@ -515,15 +516,18 @@ Future<void> _openTerminalWindow(Map<String, Object?> args) async {
 Future<void> openDeviceFiles(
   BuildContext context,
   MockDevice device, {
-  bool relayOnly = false,
+  bool? relayOnly,
 }) async {
   final state = AppScope.of(context);
-  final target = remoteTargetFor(state, device);
+  var target = remoteTargetFor(state, device);
   if (!supportsFileTarget(target)) return;
+  if (relayOnly != null && !target!.isLan) {
+    target = target.withRelayOnly(relayOnly);
+  }
   await openFileTransfer(
     context,
     target: target!,
-    relayOnly: relayOnly,
+    relayOnly: relayOnly ?? target.relayOnly,
     deviceName: device.name,
     appearance: _appearanceArguments(state.appearance),
   );

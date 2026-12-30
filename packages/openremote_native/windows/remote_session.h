@@ -54,8 +54,26 @@ class PrivacyCurtain {
   PrivacyCurtain(const PrivacyCurtain&) = delete;
   PrivacyCurtain& operator=(const PrivacyCurtain&) = delete;
 
+  // WDA_EXCLUDEFROMCAPTURE requires Windows 10 2004 (build 19041)+.
+  static bool Supported() {
+    static const bool supported = [] {
+      using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+      HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+      if (!ntdll) return false;
+      auto fn = reinterpret_cast<RtlGetVersionFn>(::GetProcAddress(ntdll, "RtlGetVersion"));
+      if (!fn) return false;
+      OSVERSIONINFOW info{};
+      info.dwOSVersionInfoSize = sizeof(info);
+      if (fn(&info) != 0) return false;
+      return info.dwMajorVersion > 10 ||
+             (info.dwMajorVersion == 10 && info.dwBuildNumber >= 19041);
+    }();
+    return supported;
+  }
+
   // "black", "blur" or "" (off).
   void Set(const std::string& style) {
+    if (!style.empty() && !Supported()) return;
     if (style == style_) return;
     Stop();
     style_ = style;
@@ -149,6 +167,23 @@ class PrivacyCurtain {
     const bool blur = style == "blur";
     HBRUSH brush = ::CreateSolidBrush(blur ? RGB(28, 30, 34) : RGB(0, 0, 0));
     Covers covers;
+    HHOOK keyboard = nullptr;
+    HHOOK mouse = nullptr;
+    auto sync_hooks = [&] {
+      if (!covers.windows.empty()) {
+        if (!keyboard) keyboard = ::SetWindowsHookExW(WH_KEYBOARD_LL, Keyboard, instance, 0);
+        if (!mouse) mouse = ::SetWindowsHookExW(WH_MOUSE_LL, Mouse, instance, 0);
+      } else {
+        if (keyboard) {
+          ::UnhookWindowsHookEx(keyboard);
+          keyboard = nullptr;
+        }
+        if (mouse) {
+          ::UnhookWindowsHookEx(mouse);
+          mouse = nullptr;
+        }
+      }
+    };
     auto place = [&] {
       std::vector<RECT> rects;
       ::EnumDisplayMonitors(nullptr, nullptr, Monitor, reinterpret_cast<LPARAM>(&rects));
@@ -168,20 +203,24 @@ class PrivacyCurtain {
           if (!w) continue;
           ::SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(brush));
           ::SetLayeredWindowAttributes(w, 0, blur ? 236 : 255, LWA_ALPHA);
-          // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+); older systems would
-          // capture it black, so fall back to monitor-only hiding there.
-          if (!::SetWindowDisplayAffinity(w, 0x11)) ::SetWindowDisplayAffinity(w, WDA_MONITOR);
+          // WDA_EXCLUDEFROMCAPTURE requires Windows 10 2004 (build 19041)+.
+          // Never fall back to WDA_MONITOR: DWM would capture the cover as
+          // solid black and blind the remote viewer.
+          if (!::SetWindowDisplayAffinity(w, 0x11)) {
+            ::DestroyWindow(w);
+            continue;
+          }
           ::ShowWindow(w, SW_SHOWNOACTIVATE);
           covers.windows.push_back(w);
         }
+        if (covers.windows.empty()) covers.rects.clear();
       }
       for (HWND w : covers.windows) {
         ::SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
       }
+      sync_hooks();
     };
     place();
-    HHOOK keyboard = ::SetWindowsHookExW(WH_KEYBOARD_LL, Keyboard, instance, 0);
-    HHOOK mouse = ::SetWindowsHookExW(WH_MOUSE_LL, Mouse, instance, 0);
     const UINT_PTR timer = ::SetTimer(nullptr, 0, 1000, nullptr);
     started();
     MSG msg;
@@ -277,7 +316,11 @@ class HostSessionControls {
 
   flutter::EncodableMap State() const {
     using flutter::EncodableValue;
-    flutter::EncodableList supports{EncodableValue("lock"), EncodableValue("lock-now"), EncodableValue("privacy"), EncodableValue("blur"), EncodableValue("relative-mouse")};
+    flutter::EncodableList supports{EncodableValue("lock"), EncodableValue("lock-now"), EncodableValue("relative-mouse")};
+    if (PrivacyCurtain::Supported()) {
+      supports.push_back(EncodableValue("privacy"));
+      supports.push_back(EncodableValue("blur"));
+    }
     const int volume = SystemSound::Volume();
     const auto current_muted = SystemSound::Muted();
     if (current_muted.has_value()) supports.push_back(EncodableValue("mute"));
@@ -367,6 +410,11 @@ class HostSessionControls {
   };
 
   void SetPrivacy(const std::string& value) {
+    if (value != "off" && !PrivacyCurtain::Supported()) {
+      privacy_ = "off";
+      curtain_.Set("");
+      return;
+    }
     privacy_ = value;
     curtain_.Set(value == "off" ? "" : value);
   }

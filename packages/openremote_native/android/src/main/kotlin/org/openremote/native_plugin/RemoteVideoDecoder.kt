@@ -13,10 +13,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 
 // The decoder owns a stable surface for its lifetime. Replay supplies an ImageReader.
 internal interface VideoOutput {
@@ -110,6 +112,7 @@ internal class RemoteVideoDecoder(
     fun selectColor(mode: String?, request: String?) = synchronized(lock) {
         stopRecoveryLocked()
         resetLocked()
+        clearRuntimeFailuresLocked()
         hdrRequest = request.takeIf { mode == "h265-hdr" }
         trueColorRequest = request.takeIf { mode == AndroidTrueColor.codec }
         trueColorOutput = null
@@ -159,7 +162,33 @@ internal class RemoteVideoDecoder(
     private val frameTimings = LinkedHashMap<Long, FrameLatencyAnchor>()
     private val receiveTimings = LinkedHashMap<Long, Long>()
     @Volatile private var receivePending = false
+    @Volatile private var currentCodecDelivered = false
+    private val runtimeFailedCodecs = HashSet<String>()
+    private var lastRuntimeFailName: String? = null
+    private var lastRuntimeFailCount = 0
     private var frameListenerCodec: MediaCodec? = null
+
+    private fun clearRuntimeFailuresLocked() {
+        runtimeFailedCodecs.clear()
+        lastRuntimeFailName = null
+        lastRuntimeFailCount = 0
+    }
+
+    private fun noteRuntimeFailureLocked(failedCodec: MediaCodec) {
+        if (currentCodecDelivered || hdrRequest != null || trueColorRequest != null) return
+        val surfaceStillValid = runCatching { videoSurface.isValid }.getOrDefault(false)
+        if (!surfaceStillValid) return
+        val failedName = runCatching { failedCodec.name }.getOrNull() ?: return
+        if (lastRuntimeFailName == failedName) {
+            lastRuntimeFailCount++
+        } else {
+            lastRuntimeFailName = failedName
+            lastRuntimeFailCount = 1
+        }
+        if (lastRuntimeFailCount >= 2 && runtimeFailedCodecs.add(failedName)) {
+            Log.w("OpenRemote", "decoder $failedName failed repeatedly with no output; skipping for fallback")
+        }
+    }
 
     private val lock = Any()
     private var recovering = false
@@ -241,7 +270,10 @@ internal class RemoteVideoDecoder(
                 }
             }
 
-            if (changed) resetLocked()
+            if (changed) {
+                resetLocked()
+                clearRuntimeFailuresLocked()
+            }
             if (slices.isEmpty()) return
             if (recovering) {
                 // IDR/BLA reset prediction in the bitstream. Keep queued, valid
@@ -299,6 +331,7 @@ internal class RemoteVideoDecoder(
                 drainLocked(decoder, waitFirstFrame = isSync || announcedW == 0)
             } catch (_: Throwable) {
                 // An acquired input index may be unusable or partially filled.
+                noteRuntimeFailureLocked(decoder)
                 resetLocked()
                 waitForKeyframeLocked()
             }
@@ -321,16 +354,24 @@ internal class RemoteVideoDecoder(
                 if (av1Config?.contentEquals(config) != true) {
                     stopRecoveryLocked()
                     resetLocked()
+                    clearRuntimeFailuresLocked()
                     av1Config = config
                 }
             }
             val config = av1Config ?: return
             if ((expectKeyframe && sequence == null) || (0 until 8).any { config[it] != frame[it] }) return
             if (codec == null) {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AV1, width, height)
-                format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8)
-                format.setByteBuffer("csd-0", ByteBuffer.wrap(config, 4, config.size - 4).slice())
-                if (!openDecoder(format, MediaFormat.MIMETYPE_VIDEO_AV1, "AV1")) return
+                val opened = openDecoder(
+                    formatFactory = {
+                        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AV1, width, height).apply {
+                            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8)
+                            setByteBuffer("csd-0", ByteBuffer.wrap(config, 4, config.size - 4).slice())
+                        }
+                    },
+                    mime = MediaFormat.MIMETYPE_VIDEO_AV1,
+                    videoName = "AV1",
+                )
+                if (!opened) return
             }
             val decoder = codec ?: return
             try {
@@ -356,6 +397,7 @@ internal class RemoteVideoDecoder(
                 }
                 drainLocked(decoder, waitFirstFrame = sequence != null || announcedW == 0)
             } catch (_: Throwable) {
+                noteRuntimeFailureLocked(decoder)
                 resetLocked()
             }
         }
@@ -366,35 +408,60 @@ internal class RemoteVideoDecoder(
         val ppsBytes = pps ?: return false
         val vpsBytes = if (hevc) (vps ?: return false) else null
         val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val format = MediaFormat.createVideoFormat(mime, 1920, 1080)
+        val (width, height) = parseVideoDimensions(hevc, spsBytes) ?: (1920 to 1080)
+        val csd0Bytes: ByteArray
+        val csd1Bytes: ByteArray?
         if (hevc) {
             val csd0 = ByteArrayOutputStream()
             writeStartCode(csd0, vpsBytes!!)
             writeStartCode(csd0, spsBytes)
             writeStartCode(csd0, ppsBytes)
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()))
+            csd0Bytes = csd0.toByteArray()
+            csd1Bytes = null
         } else {
             val csd0 = ByteArrayOutputStream()
             writeStartCode(csd0, spsBytes)
             val csd1 = ByteArrayOutputStream()
             writeStartCode(csd1, ppsBytes)
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()))
-            format.setByteBuffer("csd-1", ByteBuffer.wrap(csd1.toByteArray()))
+            csd0Bytes = csd0.toByteArray()
+            csd1Bytes = csd1.toByteArray()
         }
-        return openDecoder(format, mime, if (hevc) "H.265" else "H.264")
+        return openDecoder(
+            formatFactory = {
+                MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setByteBuffer("csd-0", ByteBuffer.wrap(csd0Bytes))
+                    if (csd1Bytes != null) {
+                        setByteBuffer("csd-1", ByteBuffer.wrap(csd1Bytes))
+                    }
+                }
+            },
+            mime = mime,
+            videoName = if (hevc) "H.265" else "H.264",
+        )
     }
 
-    private fun openDecoder(format: MediaFormat, mime: String, videoName: String): Boolean {
+    private fun applyFormatOptions(format: MediaFormat, options: DecoderFormatOptions) {
+        if (options.priorityRealtime) {
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
+        if (options.lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+    }
+
+    private fun openDecoder(formatFactory: () -> MediaFormat, mime: String, videoName: String): Boolean {
         val request = hdrRequest
         if (request != null) {
             val surface = (nativeSurface ?: hdrOutput)?.takeIf { it.isValid } ?: return false
             if (mime != MediaFormat.MIMETYPE_VIDEO_HEVC) return false
-            format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-            format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
-            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             for (name in hdrHardwareDecoders()) {
                 val created = try { MediaCodec.createByCodecName(name) } catch (_: Exception) { continue }
+                val format = formatFactory().apply {
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                }
                 if (startDecoder(created, format, surface, "H.265 Main 10")) return true
             }
             onHDRUnavailable(request)
@@ -404,46 +471,90 @@ internal class RemoteVideoDecoder(
         if (trueColor != null) {
             val surface = (nativeSurface ?: trueColorOutput)?.takeIf { it.isValid } ?: return false
             if (mime != MediaFormat.MIMETYPE_VIDEO_HEVC) return false
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             for (name in trueColorDecoders) {
                 val created = try { MediaCodec.createByCodecName(name) } catch (_: Exception) { continue }
+                val format = formatFactory().apply {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                }
                 if (startDecoder(created, format, surface, "H.265 4:4:4")) return true
             }
             onTrueColorUnavailable(trueColor)
             return false
         }
-        val surface = try { videoSurface } catch (_: Throwable) { return false }
-        if (!surface.isValid) return false
-        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        if (!softwareDecode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-        }
 
-        val ok = if (mime == MediaFormat.MIMETYPE_VIDEO_AV1) {
-            if (softwareDecode) false
-            else av1HardwareDecoders().any { name ->
-                val created = try { MediaCodec.createByCodecName(name) } catch (_: Throwable) { null }
-                created != null && startDecoder(created, format, surface, videoName)
-            }
+        val initialSurface = try { videoSurface } catch (_: Throwable) { return false }
+        if (!initialSurface.isValid) return false
+        val isAv1 = mime == MediaFormat.MIMETYPE_VIDEO_AV1
+        val rawPlan = if (isAv1) {
+            DecoderCandidatePlan(hardware = av1HardwareCandidates(), software = emptyList())
         } else {
-            val created = try {
-                val name = findPreferredDecoder(mime, preferSoftware = softwareDecode)
-                if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(mime)
-            } catch (_: Throwable) {
-                try {
-                    MediaCodec.createDecoderByType(mime)
-                } catch (_: Throwable) {
-                    null
-                }
-            }
-            created != null && startDecoder(created, format, surface, videoName)
+            decoderPlan(mime)
         }
-        if (!ok && nativeSurface != null && surface === nativeSurface) {
-            nativeSurface = null
-            nativeReady = null
-            val unavailable = nativeUnavailable
-            nativeUnavailable = null
-            unavailable?.invoke()
+        val plan = if (runtimeFailedCodecs.isEmpty()) {
+            rawPlan
+        } else {
+            DecoderCandidatePlan(
+                hardware = rawPlan.hardware.filterNot { it.name in runtimeFailedCodecs },
+                software = rawPlan.software.filterNot { it.name in runtimeFailedCodecs },
+            )
+        }
+        val startedOnNative = nativeSurface != null && initialSurface === nativeSurface
+        var fellBackFromNative = false
+        val ok = openSdrDecoderWithFallback(
+            plan = plan,
+            allowSoftwareFallback = !isAv1,
+            softwareDecodeRequested = softwareDecode,
+            hasNativeSurface = startedOnNative,
+            sdkInt = Build.VERSION.SDK_INT,
+            tryNamedCandidate = { candidate, options, useNativeSurface ->
+                val targetSurface = if (useNativeSurface) nativeSurface else runCatching { producer.surface }.getOrNull()
+                if (targetSurface == null || !targetSurface.isValid) {
+                    false
+                } else {
+                    val created = try { MediaCodec.createByCodecName(candidate.name) } catch (_: Throwable) { null }
+                    if (created == null) {
+                        false
+                    } else {
+                        val format = formatFactory().also { applyFormatOptions(it, options) }
+                        val started = startDecoder(created, format, targetSurface, videoName)
+                        if (started && !softwareDecode && !candidate.isHardware) {
+                            Log.w(
+                                "OpenRemote",
+                                "hardware decode unavailable for $videoName; fell back to software ${candidate.name}",
+                            )
+                        }
+                        started
+                    }
+                }
+            },
+            trySystemDefault = { options, useNativeSurface ->
+                val targetSurface = if (useNativeSurface) nativeSurface else runCatching { producer.surface }.getOrNull()
+                if (targetSurface == null || !targetSurface.isValid) {
+                    false
+                } else {
+                    val created = try { MediaCodec.createDecoderByType(mime) } catch (_: Throwable) { null }
+                    if (created == null) {
+                        false
+                    } else if (isSecureCodecInfo(created.codecInfo, mime) || created.name in runtimeFailedCodecs) {
+                        try { created.release() } catch (_: Throwable) {}
+                        false
+                    } else {
+                        val format = formatFactory().also { applyFormatOptions(it, options) }
+                        startDecoder(created, format, targetSurface, videoName)
+                    }
+                }
+            },
+            fallbackFromNativeSurface = {
+                fellBackFromNative = true
+                nativeSurface = null
+                nativeReady = null
+                val unavailable = nativeUnavailable
+                nativeUnavailable = null
+                unavailable?.invoke()
+                runCatching { producer.surface.isValid }.getOrDefault(false)
+            },
+        )
+        if (!ok && fellBackFromNative) {
             waitForKeyframeLocked()
         }
         return ok
@@ -452,6 +563,7 @@ internal class RemoteVideoDecoder(
     private fun startDecoder(
         created: MediaCodec, format: MediaFormat, surface: android.view.Surface, videoName: String,
     ): Boolean {
+        val codecName = runCatching { created.name }.getOrDefault("unknown")
         return try {
             val request = hdrRequest
             val trueColor = trueColorRequest
@@ -460,17 +572,14 @@ internal class RemoteVideoDecoder(
             }
             created.configure(format, surface, null, 0)
             created.start()
+            currentCodecDelivered = false
             codec = created
-            startOutputThread(created)
             if (request != null) check(installFrameListener(created, request))
             else if (trueColor != null) check(installFrameListener(created, trueColor))
             else if (onFirstSurfaceFrame != null || nativeReady != null) installFrameListener(created, null)
-            val hw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                created.codecInfo.isHardwareAccelerated
-            } else {
-                !created.name.startsWith("OMX.google.", ignoreCase = true)
-            }
+            val hw = isHardware(created.codecInfo)
             if (onFrameRendered != null && request == null && trueColor == null) installFrameListener(created, null)
+            startOutputThread(created)
             val label = buildString {
                 append(videoName)
                 append(" · MediaCodec")
@@ -481,8 +590,14 @@ internal class RemoteVideoDecoder(
                 if (trueColorRequest == null) onDecoderName(label)
             }
             true
-        } catch (_: Throwable) {
-            try { created.release() } catch (_: Throwable) {}
+        } catch (e: Throwable) {
+            Log.w("OpenRemote", "decoder start failed ($videoName / $codecName): ${e.javaClass.simpleName}: ${e.message}")
+            if (codec === created || outputCodec === created || frameListenerCodec === created) {
+                resetLocked()
+            } else {
+                try { created.stop() } catch (_: Throwable) {}
+                try { created.release() } catch (_: Throwable) {}
+            }
             false
         }
     }
@@ -584,7 +699,10 @@ internal class RemoteVideoDecoder(
                     val render = valid && !renderPaused
                     decoder.releaseOutputBuffer(outIndex, render)
                     if (render) renderedOutput()
-                    else if (valid) onOutput()
+                    else if (valid) {
+                        currentCodecDelivered = true
+                        onOutput()
+                    }
                 }
                 else -> return
             }
@@ -638,7 +756,10 @@ internal class RemoteVideoDecoder(
             val draw = render && !renderPaused && codec === decoder
             decoder.releaseOutputBuffer(index, draw)
             if (draw) renderedOutput()
-            else if (render && codec === decoder) onOutput()
+            else if (render && codec === decoder) {
+                currentCodecDelivered = true
+                onOutput()
+            }
         } catch (_: Throwable) {}
     }
 
@@ -705,7 +826,10 @@ internal class RemoteVideoDecoder(
                             if (render && smooth) pace(decoder, outIndex) else {
                                 decoder.releaseOutputBuffer(outIndex, render)
                                 if (render) renderedOutput()
-                                else if (valid) onOutput()
+                                else if (valid) {
+                                    currentCodecDelivered = true
+                                    onOutput()
+                                }
                             }
                         }
                     }
@@ -762,6 +886,7 @@ internal class RemoteVideoDecoder(
     private var deliveredW = 0
     private var deliveredH = 0
     private fun renderedOutput() {
+        currentCodecDelivered = true
         val w = announcedW
         val h = announcedH
         if (w > 0 && h > 0 && (deliveredW != w || deliveredH != h)) {
@@ -782,6 +907,7 @@ internal class RemoteVideoDecoder(
         codec = null
         outputCodec = null
         rejectedOutput = null
+        currentCodecDelivered = false
         expectKeyframe = true
         if (old != null) {
             try { old.stop() } catch (_: Throwable) {}
@@ -828,47 +954,95 @@ internal class RemoteVideoDecoder(
             }
         }
 
-        private val hevcHardwareSupported: Boolean by lazy {
-            regularCodecInfos.any { info ->
-                !info.isEncoder &&
-                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) } &&
-                    isHardware(info)
+        private val cachedDecoderPlans = ConcurrentHashMap<String, DecoderCandidatePlan>()
+
+        private fun buildCandidate(info: MediaCodecInfo, mime: String): CodecCandidate? {
+            if (info.isEncoder) return null
+            if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return null
+            val canonical = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.canonicalName else info.name
+            val alias = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.isAlias else false
+            val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
+            val secureRequired = caps?.let {
+                runCatching { it.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback) }
+                    .getOrDefault(false)
+            } ?: false
+            val secureSupported = caps?.let {
+                runCatching { it.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback) }
+                    .getOrDefault(false)
+            } ?: false
+            val lowLatency = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && caps != null) {
+                runCatching { caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) }
+                    .getOrDefault(false)
+            } else {
+                false
             }
+            return CodecCandidate(
+                name = info.name,
+                canonicalName = canonical,
+                isEncoder = false,
+                isHardware = isHardware(info),
+                isSoftware = isSoftware(info),
+                isAlias = alias,
+                securePlaybackRequired = secureRequired,
+                securePlaybackSupported = secureSupported,
+                supportsLowLatency = lowLatency,
+            )
+        }
+
+        private fun isSecureCodecInfo(info: MediaCodecInfo, mime: String): Boolean {
+            val candidate = buildCandidate(info, mime)
+            return if (candidate != null) isSecureDecoder(candidate) else isSecureCodecName(info.name)
+        }
+
+        private fun decoderPlan(mime: String): DecoderCandidatePlan =
+            cachedDecoderPlans.computeIfAbsent(mime) { key ->
+                try {
+                    val candidates = regularCodecInfos.mapNotNull { info -> buildCandidate(info, key) }
+                    planDecoderCandidates(candidates)
+                } catch (_: Throwable) {
+                    DecoderCandidatePlan(emptyList(), emptyList())
+                }
+            }
+
+        private val hevcHardwareSupported: Boolean by lazy {
+            decoderPlan(MediaFormat.MIMETYPE_VIDEO_HEVC).hardware.isNotEmpty()
         }
 
         private val cachedHdrHardwareDecoders: List<String> by lazy {
             if (Build.VERSION.SDK_INT < 34) return@lazy emptyList()
             val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
             try {
-                regularCodecInfos.mapNotNull { info ->
-                    if (info.isEncoder || !info.isHardwareAccelerated ||
-                        info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return@mapNotNull null
-                    val capabilities = info.getCapabilitiesForType(mime)
-                    info.name.takeIf {
-                        capabilities.profileLevels.any { profile ->
-                            profile.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
-                        } && capabilities.videoCapabilities.isSizeSupported(1920, 1080)
-                    }
+                val candidates = regularCodecInfos.mapNotNull { info ->
+                    val candidate = buildCandidate(info, mime) ?: return@mapNotNull null
+                    if (!candidate.isHardware || isSecureDecoder(candidate)) return@mapNotNull null
+                    val capabilities = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
+                        ?: return@mapNotNull null
+                    val supported = capabilities.profileLevels.any { profile ->
+                        profile.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                    } && capabilities.videoCapabilities.isSizeSupported(1920, 1080)
+                    candidate.takeIf { supported }
                 }
+                planDecoderCandidates(candidates).hardware.map { it.name }
             } catch (_: Exception) {
                 emptyList()
             }
         }
 
-        private val cachedAv1HardwareDecoders: List<String> by lazy {
+        private val cachedAv1HardwareCandidates: List<CodecCandidate> by lazy {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@lazy emptyList()
             val mime = MediaFormat.MIMETYPE_VIDEO_AV1
             try {
-                regularCodecInfos.mapNotNull { info ->
-                    if (info.isEncoder || !info.isHardwareAccelerated ||
-                        info.supportedTypes.none { it.equals(mime, ignoreCase = true) }
-                    ) return@mapNotNull null
-                    val capabilities = info.getCapabilitiesForType(mime)
+                val candidates = regularCodecInfos.mapNotNull { info ->
+                    val candidate = buildCandidate(info, mime) ?: return@mapNotNull null
+                    if (!candidate.isHardware || isSecureDecoder(candidate)) return@mapNotNull null
+                    val capabilities = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
+                        ?: return@mapNotNull null
                     val main8 = capabilities.profileLevels.any {
                         it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8
                     }
-                    info.name.takeIf { main8 && capabilities.videoCapabilities.isSizeSupported(1280, 720) }
+                    candidate.takeIf { main8 && capabilities.videoCapabilities.isSizeSupported(1280, 720) }
                 }
+                planDecoderCandidates(candidates).hardware
             } catch (_: Throwable) {
                 emptyList()
             }
@@ -878,8 +1052,8 @@ internal class RemoteVideoDecoder(
             val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
             val caps = regularCodecInfos.mapNotNull { info ->
                 runCatching {
-                    if (info.isEncoder || !isHardware(info) ||
-                        info.supportedTypes.none { it.equals(mime, true) }) null
+                    val candidate = buildCandidate(info, mime) ?: return@runCatching null
+                    if (!candidate.isHardware || isSecureDecoder(candidate)) null
                     else info.getCapabilitiesForType(mime).videoCapabilities
                 }.getOrNull()
             }
@@ -897,14 +1071,8 @@ internal class RemoteVideoDecoder(
 
         private fun canDecodeHevcHardware(): Boolean = hevcHardwareSupported
 
-        fun canDecodeHevcSoftware(): Boolean = try {
-            regularCodecInfos.any { info ->
-                !info.isEncoder && isSoftware(info) &&
-                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
-            }
-        } catch (_: Throwable) {
-            false
-        }
+        fun canDecodeHevcSoftware(): Boolean =
+            decoderPlan(MediaFormat.MIMETYPE_VIDEO_HEVC).software.isNotEmpty()
 
         fun codecsArgument(softwareDecode: Boolean = false): String {
             if (softwareDecode) {
@@ -925,10 +1093,7 @@ internal class RemoteVideoDecoder(
         /** "codec:hardware" for what this device decodes in hardware. */
         fun decoders(): List<String> = buildList {
             if (canDecodeHevcHardware()) add("h265:hardware")
-            if (regularCodecInfos.any { info ->
-                    !info.isEncoder && isHardware(info) &&
-                        info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
-                }) add("h264:hardware")
+            if (decoderPlan(MediaFormat.MIMETYPE_VIDEO_AVC).hardware.isNotEmpty()) add("h264:hardware")
             if (av1HardwareDecoders().isNotEmpty()) add("av1:hardware")
         }
 
@@ -948,14 +1113,15 @@ internal class RemoteVideoDecoder(
 
         private fun hdrHardwareDecoders(): List<String> = cachedHdrHardwareDecoders
 
-        private fun av1HardwareDecoders(): List<String> = cachedAv1HardwareDecoders
+        private fun av1HardwareCandidates(): List<CodecCandidate> = cachedAv1HardwareCandidates
+
+        private fun av1HardwareDecoders(): List<String> = cachedAv1HardwareCandidates.map { it.name }
 
         private fun isHardware(info: android.media.MediaCodecInfo): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 info.isHardwareAccelerated
             } else {
-                !info.name.startsWith("OMX.google.", ignoreCase = true) &&
-                    !info.name.startsWith("c2.android.", ignoreCase = true)
+                !isKnownSoftwareCodecName(info.name)
             }
         }
 
@@ -963,23 +1129,7 @@ internal class RemoteVideoDecoder(
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 info.isSoftwareOnly || !info.isHardwareAccelerated
             } else {
-                info.name.startsWith("OMX.google.", ignoreCase = true) ||
-                    info.name.startsWith("c2.android.", ignoreCase = true)
-            }
-        }
-
-        private fun findPreferredDecoder(mime: String, preferSoftware: Boolean = false): String? {
-            return try {
-                val matching = regularCodecInfos.filter { info ->
-                    !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
-                }
-                if (preferSoftware) {
-                    matching.firstOrNull { isSoftware(it) }?.name ?: matching.firstOrNull()?.name
-                } else {
-                    matching.firstOrNull { isHardware(it) }?.name ?: matching.firstOrNull()?.name
-                }
-            } catch (_: Throwable) {
-                null
+                isKnownSoftwareCodecName(info.name)
             }
         }
 

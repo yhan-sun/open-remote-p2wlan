@@ -45,6 +45,7 @@ type measuredPacer struct {
 	// True while real bottleneck queuing/congestion is active so NACK/FEC
 	// stay conservative instead of amplifying tail-drop bursts.
 	congested atomic.Bool
+	settling  atomic.Bool
 }
 
 var senderPacers sync.Map // map[*webrtc.PeerConnection]*measuredPacer
@@ -127,7 +128,7 @@ func (p *measuredPacer) senderPathVideoBudget() int {
 	// TWCC loss), keep frames compact enough for 1-RTT FEC+RTX recovery while
 	// holding wire pacing at the measured path rate for instant post-loss recovery.
 	if p.direct && !p.congested.Load() && (lossBP >= 500 || loss >= 70 && lossBP >= 200) {
-		budget = min(budget, max(hostio.MinVideoBitrate, min(8_000_000, rate*40/100)))
+		budget = min(budget, repairVideoLimit(rate, p.settling.Load()))
 	}
 	return budget
 }
@@ -179,6 +180,9 @@ func (p *measuredPacer) OnPathReport(now time.Time, report pathgcc.PathReport) {
 	q.lossBP = report.LossBP
 	if report.Pressure {
 		q.lastPressure = now
+	}
+	if report.Congested {
+		q.lastCongested = now
 	}
 	if report.Rising {
 		q.queueRise = now

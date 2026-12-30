@@ -119,13 +119,12 @@ func (b *broker) resetAccountPassword(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 400, fmt.Sprintf("密码需为 %d–%d 位", MinPasswordLength, MaxPasswordLength))
 		return
 	}
-	select {
-	case b.passwordChecks <- struct{}{}:
-		defer func() { <-b.passwordChecks }()
-	default:
+	releaseSlot, ok := b.acquirePasswordCheck()
+	if !ok {
 		accountError(w, 429, "账号服务正忙，请稍后再试")
 		return
 	}
+	defer releaseSlot()
 	b.config.Accounts.deleteMu.RLock()
 	defer b.config.Accounts.deleteMu.RUnlock()
 	if !b.resetCodes.verifyAndConsume(email, input.Code, time.Now()) {
@@ -136,7 +135,10 @@ func (b *broker) resetAccountPassword(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 503, "密码重置失败，请重新获取验证码")
 		return
 	}
-	b.config.Accounts.audit(AuditEvent{Type: "password_reset", User: email, IP: b.clientIP(r)})
+	b.authGuard.clearAccount(email)
+	clientIP := b.clientIP(r)
+	b.config.Accounts.audit(AuditEvent{Type: "password_reset", User: email, IP: clientIP})
 	b.endOtherSessions(email, "")
+	b.sendSecurityAlert(SecurityAlert{Kind: alertKindPasswordReset, User: email, IP: clientIP})
 	w.WriteHeader(http.StatusNoContent)
 }

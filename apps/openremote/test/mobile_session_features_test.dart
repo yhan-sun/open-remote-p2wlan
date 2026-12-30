@@ -426,6 +426,28 @@ void main() {
       'modes': modes,
     });
     await event({'kind': 'decoder', 'decoder': decoder});
+    final shield = find.byWidgetPredicate(
+      (w) => w is Icon && w.icon == AppIcons.shield && w.size == 18,
+    );
+    for (final privacy in ['black', 'blur', 'off']) {
+      await event({
+        'kind': 'session-state',
+        'session': {
+          'supports': ['privacy', 'blur', 'lock', 'lock-now', 'mute'],
+          'privacy': privacy,
+        },
+      });
+      expect(shield, privacy == 'off' ? findsNothing : findsOneWidget);
+      expect(
+        find.ancestor(
+          of: shield,
+          matching: find.byWidgetPredicate(
+            (w) => w is ColoredBox && w.color == Colors.black.withValues(alpha: 0.12),
+          ),
+        ),
+        findsNothing,
+      );
+    }
     await event({
       'kind': 'session-state',
       'session': {
@@ -446,7 +468,7 @@ void main() {
     final stream = find.byKey(const ValueKey('session-panel-stream'));
     await tester.tap(find.descendant(of: controls, matching: find.text('Quality')));
     await tester.pumpAndSettle();
-    expect(find.text('Stream frame rate'), findsNothing);
+    expect(find.text('Frame rate limit'), findsOneWidget);
     await tester.tap(find.text('Resolution'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('1280 × 720'));
@@ -464,6 +486,26 @@ void main() {
     });
     expect(firstFormat, containsPair('fixedSize', true));
     await applied(firstFormat);
+
+    await tester.tap(find.text('Frame rate limit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('30 FPS'));
+    await tester.pumpAndSettle();
+    final capped = commands.last;
+    expect(capped['kind'], 'video-format-set');
+    expect(capped['fps'], 30);
+    expect(capped['fixedSize'], isTrue);
+    expect(capped['limitWidth'], 1280);
+    expect(capped['limitHeight'], 720);
+    await applied(capped);
+    await tester.tap(find.text('Frame rate limit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Auto').hitTestable().first);
+    await tester.pumpAndSettle();
+    expect(commands.last['kind'], 'video-format-set');
+    expect(commands.last['fps'], 60);
+    expect(commands.where((c) => c['kind'] == 'display-config'), isEmpty);
+    await applied(commands.last);
 
     await tester.tap(find.text('Resolution'));
     await tester.pumpAndSettle();
@@ -484,6 +526,8 @@ void main() {
     final retriedFormat = commands.last;
     expect(retriedFormat['id'], isNot(latestFormat['id']));
     await applied(retriedFormat);
+    final formats = commands.where((c) => c['kind'] == 'video-format-set');
+    expect(formats.map((c) => c['fps']), [60, 30, 60, 60, 60]);
 
     await tester.tap(find.byTooltip('Back'));
     await tester.pumpAndSettle();
@@ -556,7 +600,7 @@ void main() {
     expect(find.descendant(of: stream, matching: find.text('Custom limit 10.5 Mbps')), findsOneWidget);
     final bitrate = commands.singleWhere((c) => c['kind'] == 'quality-set');
     expect(bitrate['bitrate'], 10500000);
-    expect(commands.where((c) => c['kind'] == 'video-format-set'), hasLength(3));
+    expect(formats, hasLength(5));
     await event({
       'kind': 'quality-applied',
       'id': bitrate['id'],
@@ -590,7 +634,7 @@ void main() {
       'bitrate': 500000000,
       'target': 16000000,
     });
-    expect(commands.where((c) => c['kind'] == 'video-format-set'), hasLength(3));
+    expect(formats, hasLength(5));
 
     final screen = tester.state(find.byType(PhoneSessionPage)) as CtlScreen;
     expect(screen.ctlStats!.value.bitrate, 500000000);

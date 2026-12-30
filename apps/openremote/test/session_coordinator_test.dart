@@ -140,6 +140,18 @@ void main() {
 
     await coord.dispatch(SessionCommand.setStreamLimit(const Size(1920, 1080)));
     expect(coord.preferredStreamLimit, const Size(1920, 1080));
+    await coord.dispatch(SessionCommand.setStreamFpsLimit(45));
+    final capped = coord.sharedState.value;
+    expect(capped.streamFpsLimit, 45);
+    expect(SessionSharedState.fromJson(capped.toJson()).streamFpsLimit, 45);
+    expect(capped.copyWith().streamFpsLimit, 45);
+    expect(capped.copyWith(clearStreamFpsLimit: true).streamFpsLimit, isNull);
+    await coord.dispatch(SessionCommand.setStreamFpsLimit(77));
+    expect(coord.streamFpsLimit, 45);
+    expect(coord.preferredStreamLimit, const Size(1920, 1080));
+    expect(coord.preferredBitrate, 8000000);
+    await coord.dispatch(SessionCommand.setStreamFpsLimit(null));
+    expect(coord.sharedState.value.streamFpsLimit, isNull);
     await coord.dispatch(SessionCommand.setStreamLimit(null));
     expect(coord.preferredStreamLimit, isNull);
 

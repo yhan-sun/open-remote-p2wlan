@@ -204,6 +204,19 @@ extension _SessionViewer on _PhoneSessionPageState {
     }
   }
 
+  bool _reconnectForDisplaySize() {
+    if (!mounted || !canControl || _inBackground || _restartingViewer ||
+        _remote?.platform != 'windows' || _remote?.isAssist != false ||
+        _m.lockOnEnd || _m.privacyScreen || _recovery.active) {
+      return false;
+    }
+    _hostReconnectAttempt = 0;
+    _manualReconnect = true;
+    _connectedOnce = false;
+    unawaited(_retryViewer());
+    return true;
+  }
+
   Future<void> _retryViewer({bool keepSwitching = false}) async {
     if (_restartingViewer) return;
     _restartingViewer = true;
@@ -313,13 +326,7 @@ extension _SessionViewer on _PhoneSessionPageState {
     return true;
   }
 
-  bool get _offerAutomaticRoute =>
-      _relayOnly &&
-      const {
-        '服务器未配置可用的 TURN 中转',
-        '信令服务器不支持指定安全中转',
-        '没有找到可用的直连或中继路径',
-      }.contains(_error);
+  bool get _offerAutomaticRoute => _relayOnly && canRetryAutomaticRoute(_error);
 
   Future<void> _retryAssistCode(String problem) async {
     final remote = _remote;
@@ -427,7 +434,7 @@ extension _SessionViewer on _PhoneSessionPageState {
               _setState(() => _phase = RemotePhase.waiting);
             }
           case 'recovering':
-            if (_micOn || _micChanging) unawaited(_setMicrophone(false));
+            _cancelMicrophone();
             _recovery.begin(_expireRecovery, first: _firstConnection);
             _setState(() {
               _stats = resetStatsForRecovery(_statsTracker, _stats);
@@ -501,6 +508,7 @@ extension _SessionViewer on _PhoneSessionPageState {
         final inPip = e['active'] == true;
         if (inPip) _releaseAllInput();
         _setState(() => _inPip = inPip);
+        if (!inPip) _resumeMicrophoneIfReady();
         _streamStalls.check();
         _syncMobileInputState();
       case 'route':
@@ -574,11 +582,18 @@ extension _SessionViewer on _PhoneSessionPageState {
       case 'microphone-error':
         final enabled = e['enabled'] == true;
         if (enabled && !_micChanging && !_micOn) return;
+        if (e['kind'] == 'microphone-error' || e['error'] != null) {
+          _micResume = null;
+          _micRequest = null;
+        } else if (!enabled && _micResume == _MicResume.stopping) {
+          _micResume = _MicResume.ready;
+        }
         _setState(() {
           _micChanging = _micInstalling = false;
           _micOn = enabled;
         });
         _m.update(() {});
+        _resumeMicrophoneIfReady();
         if (e['error'] case final String error) {
           _showError(S.of(context).microphoneError(error));
         }
@@ -706,7 +721,14 @@ extension _SessionViewer on _PhoneSessionPageState {
         _checkSoftwareDecode();
       case 'decode-failed':
         // Decoding stops in the background and restarts on return.
-        if (_appForeground) _decodeNotice.failed(context, _stats, _useH264);
+        if (_appForeground) {
+          _decodeNotice.failed(
+            context,
+            _stats,
+            _useH264,
+            useSoftware: !_softwareDecode ? () => _setSoftwareDecode(true) : null,
+          );
+        }
       case 'frame-stats':
         _statsTracker.applyHostFrameStats(e, displaysBusy: _displays.busy);
       case 'local-frame-stats':
@@ -934,7 +956,12 @@ extension _SessionViewer on _PhoneSessionPageState {
     }
     _setState(() => _softwareDecode = on);
     unawaited(VideoChoice.setSoftwareDecode(on));
-    if (!_live || _phase != RemotePhase.streaming) return;
+    if (!_live ||
+        _phase == RemotePhase.failed ||
+        _phase == RemotePhase.ended ||
+        _phase == RemotePhase.waiting) {
+      return;
+    }
     if (_remote?.isAssist == true) {
       final zh = S.of(context).isZh;
       showSessionHint(
@@ -947,7 +974,7 @@ extension _SessionViewer on _PhoneSessionPageState {
     _nativeDisplayNotice.dismiss();
     _recovery.end();
     _recovery.detail = null;
-    unawaited(_retryViewer(keepSwitching: true));
+    unawaited(_retryViewer(keepSwitching: _videoSize != null));
   }
 
   void _applyVideoQuality() {
@@ -967,6 +994,7 @@ extension _SessionViewer on _PhoneSessionPageState {
       extendedSizes: _stats.extendedSizes,
       modes: _stats.streamModes,
       fps: streamDisplayFrameRate(_preferredFrameRate, _displays.refreshMilliHz),
+      fpsLimit: _m.streamFpsLimit,
     );
     var changeFormat = _stats.formatReady && format != _requestedStreamFormat;
     if (changeFormat && _requestedStreamFormat == null && !format.fixedSize &&

@@ -22,11 +22,12 @@ import (
 // independent file-transfer host slot so desktop control and file transfer
 // never block or interrupt each other.
 const (
-	hostReturnGrace   = 5 * time.Second
-	takeoverLeaseTTL  = 12 * time.Second
-	hostKeySuffix     = "#host"
-	filesKeySuffix    = "#files"
-	terminalKeySuffix = "#terminal"
+	hostReturnGrace    = 5 * time.Second
+	takeoverLeaseTTL   = 12 * time.Second
+	serviceWakeTimeout = 8 * time.Second
+	hostKeySuffix      = "#host"
+	filesKeySuffix     = "#files"
+	terminalKeySuffix  = "#terminal"
 )
 
 // takeoverLease reserves an account host briefly for the device/session that
@@ -77,6 +78,8 @@ var (
 	errAccountHostBusy        = errors.New("该设备当前有传入会话")
 	errAccountHostDisabled    = errors.New("对方尚未开启同账号控制")
 	errDeviceOffline          = errors.New("设备不存在或已离线")
+	errFilesWakeNeeded        = errors.New("对方尚未开启文件传输服务")
+	errTerminalWakeNeeded     = errors.New("设备离线或终端服务暂不可用")
 )
 
 type liveDevice struct {
@@ -113,6 +116,9 @@ type liveDevice struct {
 	listApps       chan string
 	tools          chan toolEvent
 	updates        chan deviceUpdate
+	wakeFiles      bool
+	wakeTerminal   bool
+	wakeServices   chan string
 	displayReady   bool
 	displayHost    *liveDevice
 	displayTarget  *liveDevice
@@ -311,10 +317,22 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 		device.Tools, device.WakeInterfaces = false, nil
 	}
 	resident := registration.Resident && suffix == hostKeySuffix && device.Accepts
-	entry := &liveDevice{owner: owner, device: device, requests: make(chan joinRequest, 1), resident: resident, controllerOnly: controllerOnly, stopPresence: stopPresence, changed: make(chan struct{}, 1), notifications: make(chan struct{}, 1), listApps: make(chan string, 4), tools: make(chan toolEvent, 8)}
-	entry.done = p.done
-	entry.takeoverApproval = registration.TakeoverApproval
+	entry := &liveDevice{
+		owner:            owner,
+		device:           device,
+		resident:         resident,
+		controllerOnly:   controllerOnly,
+		stopPresence:     stopPresence,
+		done:             p.done,
+		takeoverApproval: registration.TakeoverApproval,
+	}
 	if controllerOnly {
+		entry.changed = make(chan struct{}, 1)
+		entry.notifications = make(chan struct{}, 1)
+		entry.listApps = make(chan string, 4)
+		if device.Tools {
+			entry.tools = make(chan toolEvent, 8)
+		}
 		if entry.takeoverApproval && owner.Device == device.ID {
 			entry.takeoverMessages = make(chan Message, 4)
 		}
@@ -325,6 +343,18 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 		if owner.Device == device.ID && mobileDisplayPlatform(device.Platform) {
 			entry.displayInvites = make(chan DisplayInvitation, 1)
 		}
+		desktopPlatform := slices.Contains([]string{"macos", "windows", "linux"}, device.Platform)
+		if registration.WakeFiles && desktopPlatform && (owner.Device == "" || owner.Device == device.ID) {
+			entry.wakeFiles = true
+		}
+		if registration.WakeTerminal && desktopPlatform && owner.Device == device.ID {
+			entry.wakeTerminal = true
+		}
+		if entry.wakeFiles || entry.wakeTerminal {
+			entry.wakeServices = make(chan string, 4)
+		}
+	} else {
+		entry.requests = make(chan joinRequest, 1)
 	}
 	// A signed-in app keeps a controller-only presence for its device; when
 	// it also accepts sessions it adds a host connection (#host) and a file
@@ -410,7 +440,7 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 	// to servers which do not opt in. A lost presence drops the flag.
 	canReportLAN := controllerOnly && owner.Device == device.ID &&
 		slices.Contains([]string{"macos", "windows", "linux"}, device.Platform)
-	if p.send(ctx, Message{Kind: "ready", Account: true, Resident: resident, Expires: owner.Expires, DisplayReady: entry.displayInvites != nil, LANBusySupported: canReportLAN}) != nil {
+	if p.send(ctx, Message{Kind: "ready", Account: true, Resident: resident, Expires: owner.Expires, DisplayReady: entry.displayInvites != nil, LANBusySupported: canReportLAN, WakeSupported: entry.wakeFiles || entry.wakeTerminal}) != nil {
 		return
 	}
 	ticker := time.NewTicker(12 * time.Second)
@@ -423,7 +453,7 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 			}
 		case message := <-p.in:
 			if entry.takeoverMessages != nil && message.Kind == "takeover-answer" {
-				b.answerTakeover(baseKey, entry, message)
+				b.answerTakeover(baseKey, entry, *message)
 				continue
 			}
 			if canReportLAN && message.Kind == "lan-busy" {
@@ -526,6 +556,10 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 			if p.send(ctx, Message{Kind: "device-update", Update: &update.DeviceUpdate}) != nil {
 				return
 			}
+		case mode := <-entry.wakeServices:
+			if p.send(ctx, Message{Kind: "wake-service", Mode: mode}) != nil {
+				return
+			}
 		case <-p.done:
 			return
 		case <-ctx.Done():
@@ -624,6 +658,9 @@ func (b *broker) selectDevice(id identity, target string, request joinRequest) e
 			return errors.New("终端要求使用已绑定的另一台设备")
 		}
 		if entry == nil || entry.owner.Device != target || !b.config.Accounts.alive(entry.owner) {
+			if presence := b.devices[id.User+"/"+target]; presence != nil && presence.wakeTerminal && presence.wakeServices != nil && b.config.Accounts.alive(presence.owner) {
+				return errTerminalWakeNeeded
+			}
 			return errors.New("设备离线或终端服务暂不可用")
 		}
 		request.viewerIdentity = id
@@ -659,6 +696,9 @@ func (b *broker) selectDevice(id identity, target string, request joinRequest) e
 	if entry == nil || !b.config.Accounts.alive(entry.owner) {
 		if request.mode == ModeFiles {
 			if presence := b.devices[id.User+"/"+target]; presence != nil && b.config.Accounts.alive(presence.owner) {
+				if presence.wakeFiles && presence.wakeServices != nil {
+					return errFilesWakeNeeded
+				}
 				return errors.New("对方尚未开启文件传输服务")
 			}
 			if host := b.devices[id.User+"/"+target+hostKeySuffix]; host != nil && b.config.Accounts.alive(host.owner) {
@@ -723,6 +763,149 @@ func (b *broker) selectDevice(id identity, target string, request joinRequest) e
 	default:
 		entry.busy = false
 		return fmt.Errorf("目标设备正忙")
+	}
+}
+
+// wakeAndSelectService wakes an on-demand files or terminal host over its
+// standing presence socket and waits for its short-lived role socket to register.
+func (b *broker) wakeAndSelectService(ctx context.Context, id identity, target string, req joinRequest) error {
+	baseKey := id.User + "/" + target
+	var suffix string
+	var timeoutErr, offlineErr error
+	switch req.mode {
+	case ModeFiles:
+		suffix = filesKeySuffix
+		timeoutErr = errors.New("文件传输服务启动超时，请重试")
+		offlineErr = errors.New("对方尚未开启文件传输服务")
+	case ModeTerminal:
+		suffix = terminalKeySuffix
+		timeoutErr = errors.New("终端服务启动超时，请重试")
+		offlineErr = errors.New("设备离线或终端服务暂不可用")
+	default:
+		return errDeviceOffline
+	}
+
+	wait, cancel := context.WithTimeout(ctx, serviceWakeTimeout)
+	defer cancel()
+	// Subscribe before waking so a fast registration cannot be missed.
+	w := &watcher{owner: identity{User: id.User}, changed: make(chan struct{}, 1), stop: cancel}
+	b.mu.Lock()
+	b.watchers[w] = struct{}{}
+	presence := b.devices[baseKey]
+	wakeAllowed := presence != nil && presence.wakeServices != nil && b.config.Accounts.alive(presence.owner) &&
+		((req.mode == ModeFiles && presence.wakeFiles) || (req.mode == ModeTerminal && presence.wakeTerminal))
+	if wakeAllowed {
+		select {
+		case presence.wakeServices <- req.mode:
+		default:
+		}
+	}
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.watchers, w)
+		b.mu.Unlock()
+	}()
+	if !wakeAllowed {
+		return offlineErr
+	}
+
+	for {
+		b.mu.Lock()
+		slot := b.devices[baseKey+suffix]
+		if req.mode == ModeFiles && slot != nil && slot.busy && b.config.Accounts.alive(slot.owner) {
+			b.mu.Unlock()
+			return errors.New("该设备当前已有文件传输会话")
+		}
+		ready := slot != nil && b.config.Accounts.alive(slot.owner) && b.config.Accounts.alive(id) &&
+			((req.mode == ModeFiles && !slot.controllerOnly && slot.device.Accepts) ||
+				(req.mode == ModeTerminal && slot.owner.Device == target))
+		lost := b.devices[baseKey] != presence || !b.config.Accounts.alive(presence.owner) || !b.config.Accounts.alive(id)
+		b.mu.Unlock()
+
+		if ready && wait.Err() == nil {
+			select {
+			case <-req.viewer.done:
+				return timeoutErr
+			default:
+			}
+			err := b.selectDevice(id, target, req)
+			if err == nil {
+				return nil
+			}
+			if (err == errTerminalWakeNeeded || err == errFilesWakeNeeded) && wait.Err() == nil {
+				// Another concurrent join claimed the slot; keep waiting for the next registration.
+				continue
+			}
+			return err
+		}
+		if lost {
+			return offlineErr
+		}
+		select {
+		case <-wait.Done():
+			return timeoutErr
+		case <-req.viewer.done:
+			return timeoutErr
+		case <-w.changed:
+		}
+	}
+}
+
+// wakeAndAwaitFilesHost wakes an on-demand files host for a verified remote
+// assistance session and returns the newly registered liveDevice.
+func (b *broker) wakeAndAwaitFilesHost(ctx context.Context, hostUser, hostDeviceID string, expectedPresence *liveDevice, viewer *peer) (*liveDevice, error) {
+	baseKey := hostUser + "/" + hostDeviceID
+	filesKey := baseKey + filesKeySuffix
+	wait, cancel := context.WithTimeout(ctx, serviceWakeTimeout)
+	defer cancel()
+	w := &watcher{owner: identity{User: hostUser}, changed: make(chan struct{}, 1), stop: cancel}
+	b.mu.Lock()
+	b.watchers[w] = struct{}{}
+	wakeAllowed := expectedPresence != nil && b.devices[baseKey] == expectedPresence &&
+		expectedPresence.wakeFiles && expectedPresence.wakeServices != nil &&
+		b.config.Accounts.alive(expectedPresence.owner)
+	if wakeAllowed {
+		if existing := b.devices[filesKey]; existing == nil || !b.config.Accounts.alive(existing.owner) {
+			select {
+			case expectedPresence.wakeServices <- ModeFiles:
+			default:
+			}
+		}
+	}
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.watchers, w)
+		b.mu.Unlock()
+	}()
+	if !wakeAllowed {
+		return nil, errors.New("设备不在线或暂不可连接")
+	}
+
+	for {
+		b.mu.Lock()
+		slot := b.devices[filesKey]
+		stillPresent := b.devices[baseKey] == expectedPresence && b.config.Accounts.alive(expectedPresence.owner)
+		if slot != nil && b.config.Accounts.alive(slot.owner) && !slot.controllerOnly && slot.device.Accepts && slot.owner.key == expectedPresence.owner.key {
+			if slot.busy {
+				b.mu.Unlock()
+				return nil, errAccountHostBusy
+			}
+			b.mu.Unlock()
+			return slot, nil
+		}
+		b.mu.Unlock()
+		if !stillPresent {
+			return nil, errors.New("设备不在线或暂不可连接")
+		}
+		select {
+		case <-wait.Done():
+			return nil, errors.New("文件传输服务启动超时，请重试")
+		case <-viewer.done:
+			return nil, errors.New("文件传输服务启动超时，请重试")
+		case <-w.changed:
+		}
 	}
 }
 

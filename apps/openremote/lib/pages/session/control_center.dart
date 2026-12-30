@@ -93,13 +93,18 @@ List<ORMenuEntry> controlCenterEntries(
         ORMenuItem(label: s.displayRefreshRate, shortcut: '60 Hz', children: const [
           ORMenuItem(label: '60 Hz', checked: true),
         ]),
-        ORMenuItem(label: s.nextScreen, icon: Icons.switch_video_outlined, shortcut: '⌥⌘N'),
+        ORMenuItem(label: s.nextScreen, icon: Icons.switch_video_outlined, isKeyCombo: true, shortcut: '⌥⌘N'),
       ]),
       ORMenuItem(label: s.quality, icon: Icons.tune_rounded, children: quality?.entries(s) ?? [
         ORMenuItem(label: s.streamResolution, shortcut: s.auto, children: [
           ORMenuItem(label: s.auto, checked: true),
           for (final limit in streamResolutionChoices(const Size(2560, 1440), true))
             ORMenuItem(label: resolutionLabel(limit)),
+        ]),
+        ORMenuItem(label: s.streamFpsLimit, shortcut: s.auto, children: [
+          ORMenuItem(label: s.auto, checked: true),
+          for (final fps in streamFpsLimits)
+            ORMenuItem(label: streamFpsLabel(fps, s)),
         ]),
         ORMenuItem(label: s.bitrate, shortcut: s.auto, children: [
           ORMenuItem(label: s.auto, checked: true),
@@ -194,6 +199,7 @@ List<ORMenuEntry> controlCenterEntries(
           ORMenuItem(
             label: s.remoteMouse,
             detail: s.remoteMouseHint,
+            isKeyCombo: true,
             shortcut: pointerLockShortcut,
             checked: !localCursor,
             enabled: !viewOnly,
@@ -230,7 +236,7 @@ List<ORMenuEntry> controlCenterEntries(
       ]),
       ORMenuItem(label: s.tools, icon: Icons.inventory_2_outlined, children: [
         ORMenuItem(label: s.fileTransfer, icon: Icons.drive_file_move_outlined, enabled: onFiles != null, onTap: onFiles),
-        ORMenuItem(label: s.enableViewMode, shortcut: viewModeShortcut, checked: viewOnly, onTap: onViewMode),
+        ORMenuItem(label: s.enableViewMode, isKeyCombo: true, shortcut: viewModeShortcut, checked: viewOnly, onTap: onViewMode),
       ]),
       ORMenuItem(label: s.more, icon: Icons.grid_view_rounded, children: [
         ORMenuItem(label: s.showNetwork, detail: networkDetail, checked: showNetwork, onTap: onNetwork),
@@ -239,6 +245,7 @@ List<ORMenuEntry> controlCenterEntries(
       ORMenuItem(
         label: fullScreen ? s.exitFullScreen : s.fullScreen,
         icon: fullScreen ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+        isKeyCombo: true,
         shortcut: fullScreenShortcut,
         onTap: onFullScreen,
       ),
@@ -252,6 +259,8 @@ class RemoteQualityMenu {
     required this.onResolution,
     this.screenPixels,
     this.savedResolution,
+    this.fpsLimit,
+    this.onFpsLimit,
     required this.onCodec,
     required this.onBitrate,
     this.preferredFps,
@@ -268,6 +277,8 @@ class RemoteQualityMenu {
   final RemoteStats stats;
   final ValueChanged<Size?> onResolution;
   final Size? screenPixels, savedResolution;
+  final int? fpsLimit;
+  final ValueChanged<int?>? onFpsLimit;
   final ValueChanged<String> onCodec;
   final ValueChanged<int?> onBitrate;
   final int? preferredFps;
@@ -298,7 +309,12 @@ class RemoteQualityMenu {
       ORMenuHeader(s.videoSection),
       ORMenuItem(
         label: s.streamResolution,
-        shortcut: streamResolutionLabel(limit, s, current: stats.size),
+        shortcut: streamResolutionLabel(
+          limit,
+          s,
+          current: stats.size,
+          screen: screenPixels,
+        ),
         enabled: ready,
         children: [
           ORMenuItem(
@@ -308,7 +324,7 @@ class RemoteQualityMenu {
           ),
           for (final choice in streamMenuChoices(screenPixels, stats))
             ORMenuItem(
-              label: resolutionLabel(choice),
+              label: resolutionLabel(streamDisplaySize(choice, screenPixels)),
               enabled: streamSelectable(choice, stats),
               checked: choice == limit,
               badge: experimentalStreamSize(choice) ? s.experimentalStreamTag : null,
@@ -317,6 +333,20 @@ class RemoteQualityMenu {
             ),
         ],
       ),
+      if (onFpsLimit != null)
+        ORMenuItem(
+          label: s.streamFpsLimit,
+          shortcut: streamFpsLabel(fpsLimit, s),
+          enabled: ready,
+          children: [
+            for (final fps in [null, ...streamFpsLimits])
+              ORMenuItem(
+                label: streamFpsLabel(fps, s),
+                checked: fps == fpsLimit,
+                onTap: () => onFpsLimit!(fps),
+              ),
+          ],
+        ),
       ORMenuItem(
         label: s.bitrate,
         shortcut: bitrate == null ? s.auto : s.bitrateLimit(bitrateMbps(bitrate)),

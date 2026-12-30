@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/dart.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -66,11 +67,14 @@ class _TestInstaller extends ReleaseInstaller {
   });
 
   final Directory root;
-  final String expectedPayload;
-  final String expectedVersion;
+  String expectedPayload;
+  String expectedVersion;
   int preparations = 0;
   int restarts = 0;
   int androidPrompts = 0;
+  final List<Directory> stagedDirs = [];
+  final List<String> stagedVersions = [];
+  final List<String> androidVersions = [];
 
   Directory get cacheDir => Directory('${root.path}/openremote-update-cache');
 
@@ -89,7 +93,10 @@ class _TestInstaller extends ReleaseInstaller {
     preparations++;
     expect(await archive.readAsString(), expectedPayload);
     expect(version, expectedVersion);
-    return root.createTemp('stage-');
+    stagedVersions.add(version);
+    final dir = await root.createTemp('stage-');
+    stagedDirs.add(dir);
+    return dir;
   }
 
   @override
@@ -106,6 +113,7 @@ class _TestInstaller extends ReleaseInstaller {
   Future<bool> requestAndroidInstall(File archive, String version) async {
     expect(await archive.readAsString(), expectedPayload);
     expect(version, expectedVersion);
+    androidVersions.add(version);
     return ++androidPrompts == 1;
   }
 }
@@ -2058,6 +2066,791 @@ void main() {
         expect(updates.transfer, UpdateTransfer.failed);
         expect(updates.transferError, 'update_package_mismatch');
         expect(updates.canInstall, isFalse);
+      },
+    );
+  });
+
+  group('single-file cache and pre-install verification', () {
+    test(
+      'switches from canceled 0.4.2 install to newly published 0.5.0, deletes old cache/part/stage, and downloads 0.5.0',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-unpin-latest-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-macos-arm64.zip';
+        const payloads = {'v0.4.2': 'payload-0.4.2', 'v0.5.0': 'payload-0.5.0'};
+        var latestTags = ['v0.4.2'];
+        final installer = _TestInstaller(
+          TargetPlatform.macOS,
+          root,
+          expectedPayload: payloads['v0.4.2']!,
+          expectedVersion: '0.4.2',
+        );
+        final updates = updater(
+          MockClient((request) async {
+            if (request.url.path.endsWith('update-feed.json')) {
+              return http.Response.bytes(
+                utf8.encode(
+                  jsonEncode([
+                    for (final tag in latestTags) release(tag, asset: asset),
+                  ]),
+                ),
+                200,
+              );
+            }
+            for (final entry in payloads.entries) {
+              if (request.url.path.contains('/${entry.key}/SHA256SUMS.txt')) {
+                final digest = sha256.convert(utf8.encode(entry.value));
+                return http.Response('$digest  $asset\n', 200);
+              }
+              if (request.url.path.contains('/${entry.key}/$asset')) {
+                return http.Response(entry.value, 200);
+              }
+            }
+            throw StateError('Unexpected request: ${request.url}');
+          }),
+          installedVersion: '0.4.1',
+          installer: installer,
+        );
+        addTearDown(updates.dispose);
+
+        await updates.check();
+        expect(updates.release?.tag, 'v0.4.2');
+        await updates.download();
+        expect(updates.canInstall, isTrue);
+        expect(updates.transfer, UpdateTransfer.ready);
+        final archiveFile = File('${installer.cacheDir.path}/$asset');
+        final partFile = File('${installer.cacheDir.path}/$asset.part');
+        final metaFile = File('${installer.cacheDir.path}/$asset.part.json');
+        expect(await archiveFile.readAsString(), 'payload-0.4.2');
+        final oldStage = installer.stagedDirs.single;
+        expect(await oldStage.exists(), isTrue);
+
+        // Simulate stale resume files alongside the single cached package.
+        await partFile.writeAsString('stale-partial');
+        await metaFile.writeAsString(
+          jsonEncode({
+            'tag': 'v0.4.2',
+            'asset': asset,
+            'sha256': sha256.convert(utf8.encode('payload-0.4.2')).toString(),
+          }),
+        );
+
+        // User cancels install (process stays alive); feed publishes v0.5.0.
+        latestTags = ['v0.4.2', 'v0.5.0'];
+        await updates.check();
+
+        expect(updates.status, UpdateStatus.available);
+        expect(updates.release?.tag, 'v0.5.0');
+        expect(updates.canInstall, isFalse);
+        expect(updates.transfer, UpdateTransfer.idle);
+        expect(updates.transferError, isNull);
+        expect(updates.downloadPercent, isNull);
+        expect(updates.downloadedArchivePath, isNull);
+        expect(await archiveFile.exists(), isFalse);
+        expect(await partFile.exists(), isFalse);
+        expect(await metaFile.exists(), isFalse);
+        expect(await oldStage.exists(), isFalse);
+
+        // Downloading now fetches v0.5.0 into the same single-file cache path.
+        installer
+          ..expectedPayload = payloads['v0.5.0']!
+          ..expectedVersion = '0.5.0';
+        await updates.download();
+        expect(updates.canInstall, isTrue);
+        expect(updates.transfer, UpdateTransfer.ready);
+        expect(updates.downloadedArchivePath, archiveFile.path);
+        expect(await archiveFile.readAsString(), 'payload-0.5.0');
+        final cacheEntries = await installer.cacheDir.list().toList();
+        expect(cacheEntries.map((e) => e.path).toList(), [archiveFile.path]);
+
+        var quit = false;
+        await updates.install(() async => quit = true);
+        expect(quit, isTrue);
+        expect(installer.restarts, 1);
+        expect(installer.stagedVersions, ['0.4.2', '0.5.0']);
+      },
+    );
+
+    test(
+      'Android switches from canceled 0.4.2 APK to newly published 0.5.0 and removes old APK',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-android-unpin-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-android.apk';
+        const payloads = {'v0.4.2': 'apk-0.4.2', 'v0.5.0': 'apk-0.5.0'};
+        var latestTags = ['v0.4.2'];
+        final installer = _TestInstaller(
+          TargetPlatform.android,
+          root,
+          expectedPayload: payloads['v0.4.2']!,
+          expectedVersion: '0.4.2',
+        );
+        final updates = updater(
+          MockClient((request) async {
+            if (request.url.path.endsWith('update-feed.json')) {
+              return http.Response.bytes(
+                utf8.encode(
+                  jsonEncode([
+                    for (final tag in latestTags) release(tag, asset: asset),
+                  ]),
+                ),
+                200,
+              );
+            }
+            for (final entry in payloads.entries) {
+              if (request.url.path.contains('/${entry.key}/SHA256SUMS.txt')) {
+                final digest = sha256.convert(utf8.encode(entry.value));
+                return http.Response('$digest  $asset\n', 200);
+              }
+              if (request.url.path.contains('/${entry.key}/$asset')) {
+                return http.Response(entry.value, 200);
+              }
+            }
+            throw StateError('Unexpected request: ${request.url}');
+          }),
+          platform: TargetPlatform.android,
+          installedVersion: '0.4.1',
+          installer: installer,
+        );
+        addTearDown(updates.dispose);
+
+        await updates.check();
+        await updates.download();
+        expect(updates.canInstall, isTrue);
+        expect(installer.androidVersions, ['0.4.2']);
+        final apkFile = File('${installer.cacheDir.path}/$asset');
+        expect(await apkFile.readAsString(), 'apk-0.4.2');
+
+        // User cancels Android install; v0.5.0 is published.
+        latestTags = ['v0.4.2', 'v0.5.0'];
+        await updates.check();
+        expect(updates.release?.tag, 'v0.5.0');
+        expect(updates.canInstall, isFalse);
+        expect(updates.transfer, UpdateTransfer.idle);
+        expect(await apkFile.exists(), isFalse);
+
+        installer
+          ..expectedPayload = payloads['v0.5.0']!
+          ..expectedVersion = '0.5.0';
+        await updates.download();
+        expect(updates.canInstall, isTrue);
+        expect(await apkFile.readAsString(), 'apk-0.5.0');
+        expect(installer.androidVersions, ['0.4.2', '0.5.0']);
+      },
+    );
+
+    test(
+      'reuses prepared 0.4.2 package across repeated checks when newest release and digest stay unchanged',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-reuse-same-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-macos-arm64.zip';
+        const payload = 'payload-0.4.2';
+        final digest = sha256.convert(utf8.encode(payload)).toString();
+        var assetRequests = 0;
+        final installer = _TestInstaller(
+          TargetPlatform.macOS,
+          root,
+          expectedPayload: payload,
+          expectedVersion: '0.4.2',
+        );
+        final updates = updater(
+          MockClient((request) async {
+            if (request.url.path.endsWith('update-feed.json')) {
+              return http.Response.bytes(
+                utf8.encode(jsonEncode([release('v0.4.2', asset: asset)])),
+                200,
+              );
+            }
+            if (request.url.path.endsWith('SHA256SUMS.txt')) {
+              return http.Response('$digest  $asset\n', 200);
+            }
+            assetRequests++;
+            return http.Response(payload, 200);
+          }),
+          installedVersion: '0.4.1',
+          installer: installer,
+        );
+        addTearDown(updates.dispose);
+
+        await updates.check();
+        await updates.download();
+        expect(assetRequests, 1);
+        expect(installer.preparations, 1);
+        expect(updates.canInstall, isTrue);
+
+        // Re-checking with the same latest release keeps the prepared package.
+        await updates.check();
+        expect(updates.release?.tag, 'v0.4.2');
+        expect(updates.status, UpdateStatus.available);
+        expect(updates.canInstall, isTrue);
+        expect(updates.transfer, UpdateTransfer.ready);
+
+        await updates.download();
+        expect(assetRequests, 1);
+        expect(installer.preparations, 1);
+
+        var quit = false;
+        await updates.install(() async => quit = true);
+        expect(quit, isTrue);
+        expect(installer.restarts, 1);
+        expect(assetRequests, 1);
+      },
+    );
+
+    test(
+      'reuses verified single-file cache across restart when digest matches and replaces it on new version',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-disk-reuse-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-macos-arm64.zip';
+        const payloads = {'v0.4.2': 'payload-0.4.2', 'v0.5.0': 'payload-0.5.0'};
+        var activeTag = 'v0.4.2';
+        var assetRequests = 0;
+
+        http.Client mockClient() => MockClient((request) async {
+          if (request.url.path.endsWith('update-feed.json')) {
+            return http.Response.bytes(
+              utf8.encode(jsonEncode([release(activeTag, asset: asset)])),
+              200,
+            );
+          }
+          final body = payloads[activeTag]!;
+          if (request.url.path.endsWith('SHA256SUMS.txt')) {
+            final digest = sha256.convert(utf8.encode(body));
+            return http.Response('$digest  $asset\n', 200);
+          }
+          assetRequests++;
+          return http.Response(body, 200);
+        });
+
+        // Session 1 downloads v0.4.2 and exits before installing.
+        final installer1 = _TestInstaller(
+          TargetPlatform.macOS,
+          root,
+          expectedPayload: payloads['v0.4.2']!,
+          expectedVersion: '0.4.2',
+        );
+        final first = updater(
+          mockClient(),
+          installedVersion: '0.4.1',
+          installer: installer1,
+        );
+        await first.check();
+        await first.download();
+        expect(assetRequests, 1);
+        first.dispose();
+
+        // Session 2 sees the same v0.4.2 and reuses the single cached file.
+        final installer2 = _TestInstaller(
+          TargetPlatform.macOS,
+          root,
+          expectedPayload: payloads['v0.4.2']!,
+          expectedVersion: '0.4.2',
+        );
+        final second = updater(
+          mockClient(),
+          installedVersion: '0.4.1',
+          installer: installer2,
+        );
+        await second.check();
+        await second.download();
+        expect(assetRequests, 1);
+        expect(second.canInstall, isTrue);
+        expect(installer2.preparations, 1);
+        second.dispose();
+
+        // Session 3 sees v0.5.0, discards stale v0.4.2 file, and downloads v0.5.0.
+        activeTag = 'v0.5.0';
+        final installer3 = _TestInstaller(
+          TargetPlatform.macOS,
+          root,
+          expectedPayload: payloads['v0.5.0']!,
+          expectedVersion: '0.5.0',
+        );
+        final third = updater(
+          mockClient(),
+          installedVersion: '0.4.1',
+          installer: installer3,
+        );
+        addTearDown(third.dispose);
+        await third.check();
+        await third.download();
+        expect(assetRequests, 2);
+        expect(third.canInstall, isTrue);
+        expect(
+          await File('${installer3.cacheDir.path}/$asset').readAsString(),
+          'payload-0.5.0',
+        );
+      },
+    );
+
+    test(
+      'invalidates cached package when same tag has a different signed digest',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-digest-change-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-macos-arm64.zip';
+        final pair = await DartEd25519().newKeyPair();
+        final publicKey = base64Encode((await pair.extractPublicKey()).bytes);
+        var currentPayload = 'payload-v0.4.2-a';
+        var serial = 1;
+        var assetRequests = 0;
+
+        Future<String> signedFeedBody() async {
+          final digest = sha256.convert(utf8.encode(currentPayload)).toString();
+          final payload = jsonEncode({
+            'serial': serial,
+            'sources': ['https://updates.example/{tag}/{asset}'],
+            'pages': ['https://updates.example/{tag}'],
+            'releases': [
+              {
+                'tag_name': 'v0.4.2',
+                'prerelease': false,
+                'body': '',
+                'assets': [
+                  {'name': asset, 'sha256': digest},
+                ],
+              },
+            ],
+          });
+          final signature = await DartEd25519().sign(
+            utf8.encode(payload),
+            keyPair: pair,
+          );
+          return jsonEncode({
+            'payload': payload,
+            'signature': base64Encode(signature.bytes),
+          });
+        }
+
+        final installer = _TestInstaller(
+          TargetPlatform.macOS,
+          root,
+          expectedPayload: currentPayload,
+          expectedVersion: '0.4.2',
+        );
+        final updates = ReleaseUpdates(
+          platform: TargetPlatform.macOS,
+          installer: installer,
+          feedKey: publicKey,
+          retryDelay: (_) async {},
+          installedBuild: () async => PackageInfo(
+            appName: 'OpenRemote',
+            packageName: 'org.openremote.app',
+            version: '0.4.1',
+            buildNumber: '10',
+          ),
+          client: MockClient((request) async {
+            if (request.url.path.endsWith('.json')) {
+              return http.Response(await signedFeedBody(), 200);
+            }
+            assetRequests++;
+            return http.Response(currentPayload, 200);
+          }),
+        );
+        addTearDown(updates.dispose);
+
+        await updates.check();
+        await updates.download();
+        expect(assetRequests, 1);
+        expect(updates.canInstall, isTrue);
+        final oldStage = installer.stagedDirs.single;
+
+        // Same tag v0.4.2 now advertises a different asset digest.
+        serial = 2;
+        currentPayload = 'payload-v0.4.2-b';
+        await updates.check();
+        expect(updates.release?.tag, 'v0.4.2');
+        expect(updates.canInstall, isFalse);
+        expect(updates.transfer, UpdateTransfer.idle);
+        expect(
+          await File('${installer.cacheDir.path}/$asset').exists(),
+          isFalse,
+        );
+        expect(await oldStage.exists(), isFalse);
+
+        installer.expectedPayload = currentPayload;
+        await updates.download();
+        expect(assetRequests, 2);
+        expect(updates.canInstall, isTrue);
+        expect(
+          await File('${installer.cacheDir.path}/$asset').readAsString(),
+          currentPayload,
+        );
+      },
+    );
+
+    test(
+      'blocks desktop install when cached archive is tampered before install, cleans cache, and allows retry',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-tamper-desktop-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-macos-arm64.zip';
+        const payload = 'good-payload-0.4.2';
+        final digest = sha256.convert(utf8.encode(payload)).toString();
+        final installer = _TestInstaller(
+          TargetPlatform.macOS,
+          root,
+          expectedPayload: payload,
+          expectedVersion: '0.4.2',
+        );
+        final updates = updater(
+          MockClient((request) async {
+            if (request.url.path.endsWith('update-feed.json')) {
+              return http.Response.bytes(
+                utf8.encode(jsonEncode([release('v0.4.2', asset: asset)])),
+                200,
+              );
+            }
+            if (request.url.path.endsWith('SHA256SUMS.txt')) {
+              return http.Response('$digest  $asset\n', 200);
+            }
+            return http.Response(payload, 200);
+          }),
+          installedVersion: '0.4.1',
+          installer: installer,
+        );
+        addTearDown(updates.dispose);
+
+        await updates.check();
+        await updates.download();
+        expect(updates.canInstall, isTrue);
+        final archiveFile = File('${installer.cacheDir.path}/$asset');
+        final stageDir = installer.stagedDirs.single;
+
+        // Tamper with the cached archive on disk before clicking install.
+        await archiveFile.writeAsString('tampered-bytes');
+
+        var quit = false;
+        await updates.install(() async => quit = true);
+        expect(installer.restarts, 0);
+        expect(quit, isFalse);
+        expect(updates.canInstall, isFalse);
+        expect(updates.transfer, UpdateTransfer.failed);
+        expect(updates.transferError, 'update_download_failed');
+        expect(updates.status, UpdateStatus.available);
+        expect(updates.release?.tag, 'v0.4.2');
+        expect(await archiveFile.exists(), isFalse);
+        expect(await stageDir.exists(), isFalse);
+
+        // Re-downloading recovers cleanly and succeeds on install.
+        await updates.download();
+        expect(updates.canInstall, isTrue);
+        await updates.install(() async => quit = true);
+        expect(installer.restarts, 1);
+        expect(quit, isTrue);
+      },
+    );
+
+    test(
+      'blocks desktop install when cached archive or stage directory is deleted before install',
+      () async {
+        for (final deleteStage in [false, true]) {
+          final root = await Directory.systemTemp.createTemp(
+            'release-deleted-desktop-',
+          );
+          addTearDown(() => root.delete(recursive: true));
+          const asset = 'open-remote-macos-arm64.zip';
+          const payload = 'good-payload-0.4.2';
+          final digest = sha256.convert(utf8.encode(payload)).toString();
+          final installer = _TestInstaller(
+            TargetPlatform.macOS,
+            root,
+            expectedPayload: payload,
+            expectedVersion: '0.4.2',
+          );
+          final updates = updater(
+            MockClient((request) async {
+              if (request.url.path.endsWith('update-feed.json')) {
+                return http.Response.bytes(
+                  utf8.encode(jsonEncode([release('v0.4.2', asset: asset)])),
+                  200,
+                );
+              }
+              if (request.url.path.endsWith('SHA256SUMS.txt')) {
+                return http.Response('$digest  $asset\n', 200);
+              }
+              return http.Response(payload, 200);
+            }),
+            installedVersion: '0.4.1',
+            installer: installer,
+          );
+          addTearDown(updates.dispose);
+
+          await updates.check();
+          await updates.download();
+          final archiveFile = File('${installer.cacheDir.path}/$asset');
+          final stageDir = installer.stagedDirs.single;
+          if (deleteStage) {
+            await stageDir.delete(recursive: true);
+          } else {
+            await archiveFile.delete();
+          }
+
+          var quit = false;
+          await updates.install(() async => quit = true);
+          expect(installer.restarts, 0);
+          expect(quit, isFalse);
+          expect(updates.canInstall, isFalse);
+          expect(updates.transfer, UpdateTransfer.failed);
+          expect(updates.transferError, 'update_download_failed');
+          expect(await archiveFile.exists(), isFalse);
+          expect(await stageDir.exists(), isFalse);
+        }
+      },
+    );
+
+    test(
+      'blocks Android install when cached APK is tampered or deleted before install',
+      () async {
+        for (final deleteFile in [false, true]) {
+          final root = await Directory.systemTemp.createTemp(
+            'release-tamper-android-',
+          );
+          addTearDown(() => root.delete(recursive: true));
+          const asset = 'open-remote-android.apk';
+          const payload = 'good-apk-0.4.2';
+          final digest = sha256.convert(utf8.encode(payload)).toString();
+          final installer = _TestInstaller(
+            TargetPlatform.android,
+            root,
+            expectedPayload: payload,
+            expectedVersion: '0.4.2',
+          );
+          final updates = updater(
+            MockClient((request) async {
+              if (request.url.path.endsWith('update-feed.json')) {
+                return http.Response.bytes(
+                  utf8.encode(jsonEncode([release('v0.4.2', asset: asset)])),
+                  200,
+                );
+              }
+              if (request.url.path.endsWith('SHA256SUMS.txt')) {
+                return http.Response('$digest  $asset\n', 200);
+              }
+              return http.Response(payload, 200);
+            }),
+            platform: TargetPlatform.android,
+            installedVersion: '0.4.1',
+            installer: installer,
+          );
+          addTearDown(updates.dispose);
+
+          await updates.check();
+          await updates.download();
+          expect(installer.androidPrompts, 1);
+          expect(updates.canInstall, isTrue);
+
+          final apkFile = File('${installer.cacheDir.path}/$asset');
+          if (deleteFile) {
+            await apkFile.delete();
+          } else {
+            await apkFile.writeAsString('tampered-apk');
+          }
+
+          await updates.install(() async {});
+          expect(installer.androidPrompts, 1);
+          expect(updates.canInstall, isFalse);
+          expect(updates.transfer, UpdateTransfer.failed);
+          expect(updates.transferError, 'update_download_failed');
+          expect(await apkFile.exists(), isFalse);
+        }
+      },
+    );
+
+    test(
+      'blocks Linux install when cached .deb is tampered before install',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-tamper-linux-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-linux-x64.deb';
+        const payload = 'good-deb-0.2.0';
+        final digest = sha256.convert(utf8.encode(payload)).toString();
+        var pkexecCalled = false;
+
+        final installer = _LinuxTestInstaller(
+          root,
+          linuxArchitectureOverride: 'x86_64',
+          linuxDebInstalledOverride: true,
+          resolveExecutablePath: () async =>
+              ReleaseInstaller.linuxInstalledExecutable,
+          findExecutable: (name) async => switch (name) {
+            'pkexec' => '/usr/bin/pkexec',
+            'apt-get' => '/usr/bin/apt-get',
+            _ => null,
+          },
+          runProcess: (executable, arguments) async {
+            if (executable == 'dpkg-deb') {
+              return ProcessResult(
+                0,
+                0,
+                'openremote-desktop\n0.2.0\namd64\n',
+                '',
+              );
+            }
+            if (executable == '/usr/bin/pkexec') {
+              pkexecCalled = true;
+              return ProcessResult(0, 0, '', '');
+            }
+            throw StateError('Unexpected process: $executable');
+          },
+        );
+        final updates = updater(
+          MockClient((request) async {
+            if (request.url.path.endsWith('update-feed.json')) {
+              return http.Response.bytes(
+                utf8.encode(jsonEncode([release('v0.2.0', asset: asset)])),
+                200,
+              );
+            }
+            if (request.url.path.endsWith('SHA256SUMS.txt')) {
+              return http.Response('$digest  $asset\n', 200);
+            }
+            return http.Response(payload, 200);
+          }),
+          platform: TargetPlatform.linux,
+          installedVersion: '0.1.9',
+          installer: installer,
+        );
+        addTearDown(updates.dispose);
+
+        await updates.check();
+        await updates.download();
+        expect(updates.canInstall, isTrue);
+
+        final debFile = File('${installer.cacheDir.path}/$asset');
+        await debFile.writeAsString('tampered-deb');
+
+        await updates.install(() async {});
+        expect(pkexecCalled, isFalse);
+        expect(updates.canInstall, isFalse);
+        expect(updates.transfer, UpdateTransfer.failed);
+        expect(updates.transferError, 'update_download_failed');
+        expect(await debFile.exists(), isFalse);
+      },
+    );
+
+    test(
+      'blocks install and cleans cache when installed version is already equal to or newer than target',
+      () async {
+        for (final (platform, asset, upgradedVersion) in const [
+          (TargetPlatform.macOS, 'open-remote-macos-arm64.zip', '0.4.2'),
+          (TargetPlatform.macOS, 'open-remote-macos-arm64.zip', '0.5.0'),
+          (TargetPlatform.android, 'open-remote-android.apk', '0.4.2'),
+        ]) {
+          final root = await Directory.systemTemp.createTemp(
+            'release-version-guard-',
+          );
+          addTearDown(() => root.delete(recursive: true));
+          const payload = 'payload-0.4.2';
+          final digest = sha256.convert(utf8.encode(payload)).toString();
+          var currentVersion = '0.4.1';
+          final installer = _TestInstaller(
+            platform,
+            root,
+            expectedPayload: payload,
+            expectedVersion: '0.4.2',
+          );
+          final updates = ReleaseUpdates(
+            client: UnsignedFeed(
+              MockClient((request) async {
+                if (request.url.path.endsWith('update-feed.json')) {
+                  return http.Response.bytes(
+                    utf8.encode(jsonEncode([release('v0.4.2', asset: asset)])),
+                    200,
+                  );
+                }
+                if (request.url.path.endsWith('SHA256SUMS.txt')) {
+                  return http.Response('$digest  $asset\n', 200);
+                }
+                return http.Response(payload, 200);
+              }),
+            ),
+            installedBuild: () async => PackageInfo(
+              appName: 'OpenRemote',
+              packageName: 'org.openremote.app',
+              version: currentVersion,
+              buildNumber: '10',
+            ),
+            platform: platform,
+            installer: installer,
+            retryDelay: (_) async {},
+          );
+          addTearDown(updates.dispose);
+
+          await updates.check();
+          await updates.download();
+          expect(updates.canInstall, isTrue);
+          final promptsBefore = installer.androidPrompts;
+
+          // Simulate external installation bringing current version >= target.
+          currentVersion = upgradedVersion;
+
+          var quit = false;
+          await updates.install(() async => quit = true);
+          expect(installer.restarts, 0);
+          expect(installer.androidPrompts, promptsBefore);
+          expect(quit, isFalse);
+          expect(updates.canInstall, isFalse);
+          expect(updates.release, isNull);
+          expect(updates.status, UpdateStatus.current);
+          expect(updates.transfer, UpdateTransfer.idle);
+          expect(
+            await File('${installer.cacheDir.path}/$asset').exists(),
+            isFalse,
+          );
+          for (final stageDir in installer.stagedDirs) {
+            expect(await stageDir.exists(), isFalse);
+          }
+        }
+      },
+    );
+
+    test(
+      'check deletes leftover single-file cache on disk when installed version is already current',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'release-clean-current-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        const asset = 'open-remote-macos-arm64.zip';
+        final installer = _TestInstaller(TargetPlatform.macOS, root);
+        await installer.cacheDir.create(recursive: true);
+        final staleFile = File('${installer.cacheDir.path}/$asset');
+        await staleFile.writeAsString('leftover-0.4.2-installer');
+
+        final updates = updater(
+          MockClient(
+            (_) async => http.Response.bytes(
+              utf8.encode(jsonEncode([release('v0.4.2', asset: asset)])),
+              200,
+            ),
+          ),
+          installedVersion: '0.4.2',
+          installer: installer,
+        );
+        addTearDown(updates.dispose);
+
+        await updates.check();
+        expect(updates.status, UpdateStatus.current);
+        expect(updates.release, isNull);
+        expect(await staleFile.exists(), isFalse);
+        expect(await installer.cacheDir.exists(), isFalse);
       },
     );
   });

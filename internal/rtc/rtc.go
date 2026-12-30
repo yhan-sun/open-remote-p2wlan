@@ -29,6 +29,9 @@ func ConfigureSettings(settings *webrtc.SettingEngine, includeLoopback, loopback
 	settings.SetIncludeLoopbackCandidate(includeLoopback || loopbackOnly)
 	settings.SetICETimeouts(iceDisconnected, iceFailed, time.Second)
 	settings.SetSCTPMaxMessageSize(sctpMaxMessage)
+	if usePlatformNet() {
+		settings.SetNet(newPlatformNet())
+	}
 	if loopbackOnly {
 		RestrictToLoopback(settings)
 	}
@@ -77,6 +80,10 @@ func RestrictToLoopback(settings *webrtc.SettingEngine) {
 
 // PeerConfig translates a signaling message's ICE servers and relay policy
 // into a Pion WebRTC configuration.
+//
+// RelayOnly is strictly fail-closed: when set, ICETransportPolicyRelay is always
+// applied even if ICEServers contains no TURN URL so direct/LAN candidates are
+// never leaked. Signaling and client session setup reject missing TURN early.
 //
 // OPENREMOTE_RELAY_TRANSPORT=tcp|udp keeps only TURN URLs of that transport
 // (STUN is untouched). TCP can be faster on networks that throttle UDP.

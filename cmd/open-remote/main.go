@@ -59,6 +59,7 @@ commands:
   generate-secret    generate a random secret for TURN_SECRET / HOST_KEY
   host               run or manage the Linux X11 host daemon
   service            run or manage the Windows background service
+  login-screen       pair, status, or revoke a login-screen controller (Windows/macOS)
   licenses           show GPLv3, source location and third-party notices
   version            print version and build information
   help [command]     show help (try: open-remote ctl -h)
@@ -108,7 +109,7 @@ func main() {
 	}
 	command, args := os.Args[1], os.Args[2:]
 	// An elevated worker must not write logs to a caller-controlled path.
-	if runtime.GOOS != "windows" || (command != "service" && command != "app-update") {
+	if command != "login-screen" && (runtime.GOOS != "windows" || (command != "service" && command != "app-update")) {
 		logging.Start(os.Getenv("OPENREMOTE_LOG_DIR"), command)
 	}
 	defer func() {
@@ -143,6 +144,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "login-screen":
+		err = loginCommand(ctx, args)
 	case "lan":
 		err = lan.Run(ctx, os.Stdin, os.Stdout)
 	case "device-tools":
@@ -327,6 +330,9 @@ func serve(ctx context.Context, args []string) error {
 		if err == nil {
 			accounts.SetMaxAccounts(*maxAccounts)
 			err = accounts.StartAuditRetention(ctx, *auditDays)
+		}
+		if err == nil {
+			accounts.StartSessionMaintenance(ctx)
 		}
 		if err != nil {
 			return fmt.Errorf("open account store: %w", err)

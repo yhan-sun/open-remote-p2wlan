@@ -41,6 +41,7 @@ internal class RemoteChannel(
     private val videoUnderlay = RemoteVideoUnderlay(onSurfaceReady = onRefreshRateNeeded)
 
     init {
+        OpenRemoteViewerCore.init(context)
         channel.setMethodCallHandler(this)
         fileChannel.setMethodCallHandler(this)
         AndroidTrueColor.prepare()
@@ -71,6 +72,7 @@ internal class RemoteChannel(
                 if (id.isEmpty() || server == null || files.containsKey(id)) {
                     result.error("invalid_request", null, null)
                 } else try {
+                    OpenRemoteViewerCore.init(context)
                     files[id] = RemoteFiles(server, File(filesDirectory, "Transfers"), args["terminal"] == true) { body ->
                         if (body == null) files.remove(id)
                         fileChannel.invokeMethod("filesEvent", mapOf("id" to id, "body" to body))
@@ -92,6 +94,7 @@ internal class RemoteChannel(
                         val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
                         val network = cm?.activeNetwork ?: return@runCatching
                         if (OpenRemoteViewerCore.loaded) {
+                            OpenRemoteViewerCore.init(context)
                             OpenRemoteViewerCore.nativePrepareInitial(origin, network.networkHandle)
                         }
                     }

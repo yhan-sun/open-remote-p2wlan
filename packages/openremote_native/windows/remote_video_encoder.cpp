@@ -698,6 +698,10 @@ bool VideoEncoder::ReopenCurrentBackend(int bitrate, const char* reason) {
 bool VideoEncoder::OpenSoftware(int bitrate) {
   Reset();
   ok_ = false;
+  if (!Foundation::Available()) {
+    error_ = "Media Foundation is unavailable";
+    return false;
+  }
   if (hevc_ || av1_) {
     if (error_.empty()) error_ = av1_ ? "No GPU AV1 encoder" : "No GPU H.265 encoder";
     return false;
@@ -843,6 +847,7 @@ bool VideoEncoder::EncodeTexture(ID3D11Texture2D* texture, int64_t source_us) {
   if (mft_reopen_for_bitrate_.exchange(false, std::memory_order_relaxed)) {
     if (!ReopenCurrentBackend(bitrate_, "bitrate_mismatch") || !gpu_input()) return false;
   }
+  if (!encoder_ || !Foundation::Available()) return false;
   ComPtr<IMFSample> sample;
   ComPtr<IMFMediaBuffer> buffer;
   if (FAILED(::MFCreateSample(&sample)) ||
@@ -963,6 +968,7 @@ bool VideoEncoder::Encode(const std::vector<uint8_t>& nv12, int64_t source_us) {
   if (async_ && mft_reopen_for_bitrate_.exchange(false, std::memory_order_relaxed)) {
     if (!ReopenCurrentBackend(bitrate_, "bitrate_mismatch")) return false;
   }
+  if (!encoder_ || !Foundation::Available()) return false;
   const Send& send = send_;
   ComPtr<IMFSample> sample;
   ComPtr<IMFMediaBuffer> buffer;
@@ -1032,6 +1038,10 @@ void VideoEncoder::Reset() {
 }
 
 bool VideoEncoder::OpenHardware(int bitrate, ID3D11Device* device) {
+  if (!Foundation::Available()) {
+    error_ = "Media Foundation is unavailable";
+    return false;
+  }
   MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, av1_ ? MFVideoFormat_AV1 : hevc_ ? MFVideoFormat_HEVC : MFVideoFormat_H264};
   IMFActivate** list = nullptr;
   UINT32 count = 0;

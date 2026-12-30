@@ -868,9 +868,12 @@ func (b *broker) adminAccountAction(w http.ResponseWriter, r *http.Request, admi
 		err, event = store.resetTwoFactor(user), "admin_reset_2fa"
 	case "unlock":
 		err, event = store.updateRecord(user, func(record *credentialRecord) error {
-			record.FailedAttempts, record.LockedUntil = 0, 0
+			record.FailedAttempts, record.LockedUntil, record.LockStrikes, record.LastFailureAt = 0, 0, 0, 0
 			return nil
 		}), "admin_unlock"
+		if err == nil {
+			b.authGuard.clearAccount(user)
+		}
 	default:
 		accountError(w, 404, "未知操作")
 		return
@@ -885,9 +888,11 @@ func (b *broker) adminAccountAction(w http.ResponseWriter, r *http.Request, admi
 		b.mu.Unlock()
 	}
 	b.invalidateAdminCache()
-	store.audit(AuditEvent{Type: event, User: user, Actor: admin.User, IP: b.clientIP(r)})
+	clientIP := b.clientIP(r)
+	store.audit(AuditEvent{Type: event, User: user, Actor: admin.User, IP: clientIP})
 	if action == "reset-2fa" {
-		store.audit(AuditEvent{Type: "2fa_reset", User: user, Actor: admin.User, IP: b.clientIP(r)})
+		store.audit(AuditEvent{Type: "2fa_reset", User: user, Actor: admin.User, IP: clientIP})
+		b.sendSecurityAlert(SecurityAlert{Kind: alertKind2FAReset, User: user})
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1141,17 +1146,17 @@ func (b *broker) adminRemoveDevice(w http.ResponseWriter, r *http.Request, admin
 	if !ok {
 		return
 	}
-	b.mu.Lock()
 	err := b.config.Accounts.removeDevice(user, device)
 	if err == nil {
+		b.mu.Lock()
 		for _, live := range b.devices {
 			if live.owner.User == user && (live.device.ID == device || live.owner.Device == device) {
 				live.stopPresence()
 			}
 		}
 		b.devicesChangedLocked(user)
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
 	switch {
 	case errors.Is(err, errDeviceNotFound):
 		accountError(w, 404, "设备不存在")

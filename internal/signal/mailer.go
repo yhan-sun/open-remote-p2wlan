@@ -143,6 +143,14 @@ func (m *SMTPMailer) SendPasswordResetCode(ctx context.Context, to, code string,
 	return m.sendAccountCode(ctx, to, code, ttl, "Open Remote 密码重置验证码", "重置 Open Remote 账号的密码")
 }
 
+func (m *SMTPMailer) SendSecurityAlert(ctx context.Context, alert SecurityAlert) error {
+	subject, body, ok := formatSecurityAlert(alert)
+	if !ok {
+		return fmt.Errorf("unknown security alert kind %q", alert.Kind)
+	}
+	return m.sendMail(ctx, alert.User, subject, body)
+}
+
 func (m *SMTPMailer) sendAccountCode(ctx context.Context, to, code string, ttl time.Duration, subject, action string) error {
 	minutes := max(1, int(ttl.Round(time.Minute)/time.Minute))
 	body := fmt.Sprintf(
@@ -330,5 +338,14 @@ func (m logMailer) SendAccountExists(_ context.Context, to string) error {
 
 func (m logMailer) SendPasswordResetCode(_ context.Context, to, code string, ttl time.Duration) error {
 	m.logf("[dev-mail] password reset code for %s: %s (valid %s)", to, code, ttl)
+	return nil
+}
+
+func (m logMailer) SendSecurityAlert(_ context.Context, alert SecurityAlert) error {
+	subject, _, ok := formatSecurityAlert(alert)
+	if !ok {
+		return fmt.Errorf("unknown security alert kind %q", alert.Kind)
+	}
+	m.logf("[dev-mail] security alert (%s) for %s from %s: %s", alert.Kind, alert.User, formatAlertIP(alert.IP), subject)
 	return nil
 }

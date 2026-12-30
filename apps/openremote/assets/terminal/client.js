@@ -371,7 +371,7 @@
     generation++;
     clearTimeout(polling);
     observer?.disconnect(); term?.dispose();
-    el('screen').replaceChildren();
+    el('screen').textContent='';
     el('screen').classList.add('hydrating');
     id = r.id; offset = 0; writer = !!r.writer; ended = !!r.ended; history = !!r.history;
     replay = true; hydrating = true; pendingChunks = []; sentCols = 0; sentRows = 0; fitted = false;
@@ -521,7 +521,7 @@
         hydrating=false;pendingChunks=[];sentCols=0;sentRows=0;fitted=false;
         modifiers={};
         el('screen').classList.remove('hydrating');
-        el('screen').replaceChildren();break;
+        el('screen').textContent='';break;
       case 'resize':scheduleResize();break;
       case 'paste':
         if(writer && !ended && !replay && online && term) {

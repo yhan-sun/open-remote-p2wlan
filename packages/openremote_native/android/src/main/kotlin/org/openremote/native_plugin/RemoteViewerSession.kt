@@ -374,6 +374,7 @@ internal class RemoteViewerSession(
                 hdrDecode = hdrDecode,
             ),
         ))
+        OpenRemoteViewerCore.init(context)
         val handle = OpenRemoteViewerCore.nativeStart(server, codecs, listener)
         if (handle <= 0L) {
             decoder.release()

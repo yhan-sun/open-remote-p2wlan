@@ -10,7 +10,47 @@
 
 const $ = (selector) => document.querySelector(selector);
 const tokenKey = "openremote-admin-token";
-let token = sessionStorage.getItem(tokenKey) || "";
+
+function readStorage(key) {
+  try { return sessionStorage.getItem(key) || ""; } catch (_) { return ""; }
+}
+function writeStorage(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch (_) { /* strict privacy / sandboxed WebView */ }
+}
+function openDialog(dialog) {
+  if (!dialog) return;
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) dialog.showModal();
+    return;
+  }
+  dialog.setAttribute("open", "");
+  dialog.classList.add("dialog-fallback");
+}
+function closeDialog(dialog) {
+  if (!dialog) return;
+  if (typeof dialog.close === "function") {
+    if (dialog.open) dialog.close();
+    return;
+  }
+  if (dialog.hasAttribute("open")) {
+    dialog.removeAttribute("open");
+    dialog.classList.remove("dialog-fallback");
+    dialog.dispatchEvent(new Event("close"));
+  }
+}
+function isDialogOpen(dialog) {
+  return !!(dialog && (dialog.open || dialog.hasAttribute("open")));
+}
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  const open = document.querySelector("dialog.dialog-fallback[open]");
+  if (open) closeDialog(open);
+});
+
+let token = readStorage(tokenKey);
 let ticket = "";
 let recoveryMode = false;
 let tab = "overview";
@@ -19,6 +59,9 @@ let deviceOffset = 0;
 let eventOffset = 0;
 let latestServerUpdate = null;
 let relaySearchRequest = 0;
+let notifyPreviewing = false;
+let activeNotification = null;
+let copyResetTimer = 0;
 const pageLimit = 50;
 const eventLimit = 50;
 
@@ -46,6 +89,7 @@ const failureNames = {password: "密码错误", two_factor: "验证码错误", l
 const modeNames = {control: "远程控制", view: "远程查看", files: "文件传输", terminal: "远程终端"};
 const kindNames = {account: "同账号", assist: "远程协助", code: "配对码"};
 const notifyCategories = {notice: "公告消息", maintenance: "维护通知", update: "版本更新", event: "活动消息"};
+const notifyCategoryClasses = {notice: "tag", maintenance: "tag warn", update: "tag accent", event: "tag event"};
 
 class ApiError extends Error {
   constructor(message, status, code) { super(message); this.status = status; this.code = code; }
@@ -127,9 +171,14 @@ function emptyRow(tbody, columns, message) {
 // ---- Sign-in ----
 
 function showSignIn(message = "") {
-  $("#create-account").close();
-  $("#manage-account").close();
-  $("#server-update-dialog").close();
+  closeDialog($("#create-account"));
+  closeDialog($("#manage-account"));
+  closeDialog($("#server-update-dialog"));
+  closeDialog($("#notification-detail-dialog"));
+  activeNotification = null;
+  $("#notify-detail-body").replaceChildren();
+  $("#notify-detail-link-card").hidden = true;
+  $("#notify-detail-link").removeAttribute("href");
   $("#app").hidden = true;
   // A signed-out page must not retain IP rows or filters in the DOM.
   accountRequest++;
@@ -149,6 +198,10 @@ function showSignIn(message = "") {
   $("#server-update").replaceChildren();
   $("#server-update").hidden = true;
   $("#overview-update-dot").hidden = true;
+  $("#notify-form").reset();
+  $("#notify-preview").replaceChildren();
+  updateNotifyCharCount();
+  setNotifyPreview(false);
   for (const input of document.querySelectorAll(".filters input")) input.value = "";
   for (const select of document.querySelectorAll(".filters select")) select.value = "";
   for (const id of ["#accounts-page", "#devices-page", "#page"]) $(id).textContent = "";
@@ -220,7 +273,7 @@ async function finishSignIn(newToken) {
   token = newToken;
   try {
     await enter();
-    sessionStorage.setItem(tokenKey, token);
+    writeStorage(tokenKey, token);
   } catch (error) {
     // Not an admin (or no 2FA): drop the session we just made.
     await api("/api/account/session", {method: "DELETE"}).catch(() => {});
@@ -241,7 +294,7 @@ async function enter() {
 $("#signout").addEventListener("click", async () => {
   await api("/api/account/session", {method: "DELETE"}).catch(() => {});
   token = "";
-  sessionStorage.removeItem(tokenKey);
+  writeStorage(tokenKey, "");
   showSignIn("已退出。");
 });
 
@@ -418,7 +471,7 @@ async function show(next, automatic = false) {
   } catch (error) {
     if (error.status === 401 || error.code === "admin_2fa_required" || error.code === "admin_password_required" || error.code === "not_admin") {
       token = "";
-      sessionStorage.removeItem(tokenKey);
+      writeStorage(tokenKey, "");
       showSignIn(error.message);
       return;
     }
@@ -445,7 +498,7 @@ function manageAccount(a) {
   actions.replaceChildren();
   function action(label, path, success, question) {
     const request = () => {
-      dialog.close();
+      closeDialog(dialog);
       if (path) return api(target + path, {method: "POST"});
       return api(target + (a.invited ? "/invitation" : ""), {method: "DELETE"});
     };
@@ -463,10 +516,10 @@ function manageAccount(a) {
   if (a.invited && !a.deleting) action("撤销邀请", "", "已撤销邀请", "撤销对 " + a.email + " 的邀请？已发送的验证码将失效。");
   else if (!a.admin) action(a.deleting ? "重试删除" : "删除账号", "", "已删除 " + a.email,
     "永久删除 " + a.email + "？\n\n该账号会立即下线，服务器上的设备绑定、收藏、协助设置、壁纸和快捷启动数据将被清除。此操作无法撤销，不影响设备上的局域网配对。");
-  dialog.showModal();
+  openDialog(dialog);
 }
 
-$("#close-manage").addEventListener("click", () => $("#manage-account").close());
+$("#close-manage").addEventListener("click", () => closeDialog($("#manage-account")));
 $("#manage-account").addEventListener("close", () => {
   $("#manage-email").textContent = "";
   $("#manage-actions").replaceChildren();
@@ -474,8 +527,8 @@ $("#manage-account").addEventListener("close", () => {
 
 const createDialog = $("#create-account");
 const createForm = $("#create-form");
-$("#new-account").addEventListener("click", () => createDialog.showModal());
-$("#cancel-create").addEventListener("click", () => createDialog.close());
+$("#new-account").addEventListener("click", () => openDialog(createDialog));
+$("#cancel-create").addEventListener("click", () => closeDialog(createDialog));
 createDialog.addEventListener("close", () => {
   createForm.reset();
   createForm.querySelector(".status").textContent = "";
@@ -490,11 +543,11 @@ createForm.addEventListener("submit", async event => {
   button.disabled = $("#new-account").disabled = true;
   try {
     const account = await api("/admin/api/accounts", {method: "POST", body});
-    createDialog.close();
+    closeDialog(createDialog);
     setStatus("邀请已发送至 " + account.email, true);
     await loaders.accounts();
   } catch (error) {
-    if (createDialog.open) status.textContent = error.message;
+    if (isDialogOpen(createDialog)) status.textContent = error.message;
     else setStatus(error.message);
   } finally {
     button.disabled = $("#new-account").disabled = false;
@@ -521,67 +574,246 @@ function onlineUsersStat(count) {
 
 const smtpNames = {smtp: "已配置", log: "未配置（验证码写入日志）", none: "未配置"};
 
-function safeHttpsUrl(raw) {
+function safeUrl(raw, allowHttp = false) {
   if (!raw) return "";
   try {
-    const parsed = new URL(String(raw).trim());
-    return parsed.protocol === "https:" && parsed.hostname ? parsed.toString() : "";
+    let value = String(raw).trim();
+    if (value.startsWith("<") && value.endsWith(">") && value.length > 2) {
+      value = value.slice(1, -1).trim();
+    }
+    const parsed = new URL(value);
+    const okProtocol = parsed.protocol === "https:" || (allowHttp && parsed.protocol === "http:");
+    return okProtocol && parsed.hostname ? parsed.toString() : "";
   } catch (_) {
     return "";
   }
 }
 
-function appendInlineMarkdown(parent, text) {
-  const tokenRe = /`([^`]+)`|!\[([^\]]*)\]\(([^)\n]+)\)|\[([^\]]+)\]\(([^)\n]+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|~~([^~\n]+)~~|(https:\/\/[^\s<>)\]]+)/g;
+function safeHttpsUrl(raw) {
+  return safeUrl(raw, false);
+}
+
+function isEscapedAt(text, index) {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+function findClosingTicks(text, start, count) {
+  let i = start;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let run = 0;
+      while (i + run < text.length && text[i + run] === "`") run++;
+      if (run === count) return i;
+      i += run;
+    } else {
+      i++;
+    }
+  }
+  return -1;
+}
+
+function hasUnescapedPipe(line) {
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === "\\" && i + 1 < line.length) { i += 2; continue; }
+    if (ch === "`") {
+      let ticks = 0;
+      while (i + ticks < line.length && line[i + ticks] === "`") ticks++;
+      const close = findClosingTicks(line, i + ticks, ticks);
+      i = close >= 0 ? close + ticks : i + ticks;
+      continue;
+    }
+    if (ch === "|") return true;
+    i++;
+  }
+  return false;
+}
+
+function splitTableRow(line) {
+  let text = String(line || "").trim();
+  if (!text || text === "|" || !hasUnescapedPipe(text)) return null;
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|") && !isEscapedAt(text, text.length - 1)) text = text.slice(0, -1);
+
+  const cells = [];
+  let current = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      current += text[i + 1] === "|" ? "|" : ch + text[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let ticks = 0;
+      while (i + ticks < text.length && text[i + ticks] === "`") ticks++;
+      const close = findClosingTicks(text, i + ticks, ticks);
+      if (close >= 0) {
+        current += text.slice(i, i + ticks);
+        let j = i + ticks;
+        while (j < close) {
+          if (text[j] === "\\" && j + 1 < close && text[j + 1] === "|") {
+            current += "|";
+            j += 2;
+          } else {
+            current += text[j];
+            j++;
+          }
+        }
+        current += text.slice(close, close + ticks);
+        i = close + ticks;
+        continue;
+      }
+      current += text.slice(i, i + ticks);
+      i += ticks;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableDelimiterRow(line) {
+  const cells = splitTableRow(line);
+  if (!cells || !cells.length) return null;
+  const alignments = [];
+  for (const cell of cells) {
+    if (!/^:?-+:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    alignments.push(left && right ? "center" : right ? "right" : "left");
+  }
+  return alignments;
+}
+
+function replaceHtmlBreaksOutsideCode(cell) {
+  if (!cell.includes("<")) return cell;
+  let out = "";
+  let i = 0;
+  while (i < cell.length) {
+    const ch = cell[i];
+    if (ch === "\\" && i + 1 < cell.length) {
+      out += cell.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let ticks = 0;
+      while (i + ticks < cell.length && cell[i + ticks] === "`") ticks++;
+      const close = findClosingTicks(cell, i + ticks, ticks);
+      const end = close >= 0 ? close + ticks : i + ticks;
+      out += cell.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "<") {
+      const m = cell.slice(i).match(/^<br\s*\/?>/i);
+      if (m) {
+        out += "\n";
+        i += m[0].length;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function appendInlineLine(parent, text, options = {}) {
+  const allowHttp = Boolean(options.allowHttp);
+  const tokenRe = /\\([\\`*_{}\[\]()#+\-.!~|>])|`([^`]+)`|!\[([^\]]*)\]\(([^)\n]+)\)|\[([^\]]+)\]\(([^)\n]+)\)|\*\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*\*|\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*|\*([^\s*](?:[^*\n]*[^\s*])?)\*|~~([^~\n]+)~~|(https?:\/\/[^\s<>)\]]+)/g;
   let cursor = 0;
   for (const m of text.matchAll(tokenRe)) {
     if (m.index > cursor) parent.append(document.createTextNode(text.slice(cursor, m.index)));
     if (m[1] !== undefined) {
-      parent.append(el("code", {}, m[1]));
+      parent.append(document.createTextNode(m[1]));
     } else if (m[2] !== undefined) {
-      if (m[2]) parent.append(document.createTextNode(m[2]));
-    } else if (m[4] !== undefined) {
-      const href = safeHttpsUrl(m[5]);
+      parent.append(el("code", {}, m[2]));
+    } else if (m[3] !== undefined) {
+      if (m[3]) parent.append(document.createTextNode(m[3]));
+    } else if (m[5] !== undefined) {
+      const href = safeUrl(m[6], allowHttp);
       if (href) {
         const a = el("a", {href, target: "_blank", rel: "noreferrer"});
-        appendInlineMarkdown(a, m[4]);
+        appendInlineLine(a, m[5], options);
         parent.append(a);
       } else {
-        appendInlineMarkdown(parent, m[4]);
+        appendInlineLine(parent, m[5], options);
       }
-    } else if (m[6] !== undefined) {
-      const strong = el("strong");
-      appendInlineMarkdown(strong, m[6]);
-      parent.append(strong);
     } else if (m[7] !== undefined) {
+      const strong = el("strong");
       const em = el("em");
-      appendInlineMarkdown(em, m[7]);
-      parent.append(em);
+      appendInlineLine(em, m[7], options);
+      strong.append(em);
+      parent.append(strong);
     } else if (m[8] !== undefined) {
-      const del = el("del");
-      appendInlineMarkdown(del, m[8]);
-      parent.append(del);
+      const strong = el("strong");
+      appendInlineLine(strong, m[8], options);
+      parent.append(strong);
     } else if (m[9] !== undefined) {
-      let rawUrl = m[9];
-      let suffix = "";
-      while (/[.,;:!?。，；！？）)】》]$/.test(rawUrl)) {
-        suffix = rawUrl.slice(-1) + suffix;
-        rawUrl = rawUrl.slice(0, -1);
+      const em = el("em");
+      appendInlineLine(em, m[9], options);
+      parent.append(em);
+    } else if (m[10] !== undefined) {
+      const del = el("del");
+      appendInlineLine(del, m[10], options);
+      parent.append(del);
+    } else if (m[11] !== undefined) {
+      if (m.index > 0 && /[A-Za-z0-9_]/.test(text[m.index - 1])) {
+        parent.append(document.createTextNode(m[11]));
+      } else {
+        let rawUrl = m[11];
+        let suffix = "";
+        while (rawUrl.length > 0) {
+          const last = rawUrl.slice(-1);
+          if (/[.,;:!?。，；！？）)】》]/.test(last)) {
+            suffix = last + suffix;
+            rawUrl = rawUrl.slice(0, -1);
+            continue;
+          }
+          if (last === ")" && (rawUrl.match(/\)/g) || []).length > (rawUrl.match(/\(/g) || []).length) {
+            suffix = last + suffix;
+            rawUrl = rawUrl.slice(0, -1);
+            continue;
+          }
+          break;
+        }
+        const href = safeUrl(rawUrl, allowHttp);
+        if (href) parent.append(el("a", {href, target: "_blank", rel: "noreferrer"}, rawUrl));
+        else parent.append(document.createTextNode(rawUrl));
+        if (suffix) parent.append(document.createTextNode(suffix));
       }
-      const href = safeHttpsUrl(rawUrl);
-      if (href) parent.append(el("a", {href, target: "_blank", rel: "noreferrer"}, rawUrl));
-      else parent.append(document.createTextNode(rawUrl));
-      if (suffix) parent.append(document.createTextNode(suffix));
     }
     cursor = m.index + m[0].length;
   }
   if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
 }
 
-function renderMarkdown(container, raw) {
+function appendInlineMarkdown(parent, text, options = {}) {
+  const parts = String(text || "").split("\n");
+  parts.forEach((part, idx) => {
+    if (idx > 0) parent.append(el("br"));
+    appendInlineLine(parent, part, options);
+  });
+}
+
+function renderMarkdown(container, raw, options = {}) {
   container.replaceChildren();
   const lines = String(raw || "").replace(/\r\n?/g, "\n").split("\n");
-  const isBlockStart = (line) =>
+  const isSingleLineBlockStart = (line) =>
     /^ {0,3}(`{3,}|~{3,})/.test(line) ||
     /^ {0,3}<!--.*-->\s*$/.test(line) ||
     /^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line) ||
@@ -589,6 +821,19 @@ function renderMarkdown(container, raw) {
     /^ {0,3}>\s?/.test(line) ||
     /^ *[-*+]\s+/.test(line) ||
     /^ *\d+[.)]\s+/.test(line);
+
+  const isTableStart = (idx) => {
+    if (idx + 1 >= lines.length) return false;
+    const headerLine = lines[idx];
+    const delimLine = lines[idx + 1];
+    if (!headerLine.trim() || !delimLine.trim() || isSingleLineBlockStart(headerLine)) return false;
+    const headerCells = splitTableRow(headerLine);
+    if (!headerCells || !headerCells.length) return false;
+    const aligns = parseTableDelimiterRow(delimLine);
+    return aligns !== null && aligns.length === headerCells.length;
+  };
+
+  const isBlockStart = (idx) => isSingleLineBlockStart(lines[idx]) || isTableStart(idx);
 
   let i = 0;
   while (i < lines.length) {
@@ -609,10 +854,11 @@ function renderMarkdown(container, raw) {
       i++;
       continue;
     }
-    const heading = line.match(/^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
+    const heading = line.match(/^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (heading) {
-      const h = el("h3");
-      appendInlineMarkdown(h, heading[1]);
+      const level = Math.min(3, heading[1].length);
+      const h = el("h" + level);
+      appendInlineMarkdown(h, heading[2], options);
       container.append(h);
       i++;
       continue;
@@ -624,7 +870,7 @@ function renderMarkdown(container, raw) {
         i++;
       }
       const bq = el("blockquote");
-      appendInlineMarkdown(bq, qLines.join("\n").trim());
+      appendInlineMarkdown(bq, qLines.join("\n").trim(), options);
       container.append(bq);
       continue;
     }
@@ -632,7 +878,7 @@ function renderMarkdown(container, raw) {
       const ul = el("ul");
       while (i < lines.length && /^ *[-*+]\s+/.test(lines[i])) {
         const li = el("li");
-        appendInlineMarkdown(li, lines[i].replace(/^ *[-*+]\s+/, "").trim());
+        appendInlineMarkdown(li, lines[i].replace(/^ *[-*+]\s+/, "").trim(), options);
         ul.append(li);
         i++;
       }
@@ -643,15 +889,48 @@ function renderMarkdown(container, raw) {
       const ol = el("ol");
       while (i < lines.length && /^ *\d+[.)]\s+/.test(lines[i])) {
         const li = el("li");
-        appendInlineMarkdown(li, lines[i].replace(/^ *\d+[.)]\s+/, "").trim());
+        appendInlineMarkdown(li, lines[i].replace(/^ *\d+[.)]\s+/, "").trim(), options);
         ol.append(li);
         i++;
       }
       container.append(ol);
       continue;
     }
+    if (isTableStart(i)) {
+      const headerCells = splitTableRow(lines[i]);
+      const aligns = parseTableDelimiterRow(lines[i + 1]);
+      const colCount = aligns.length;
+      const theadRow = el("tr");
+      for (let col = 0; col < colCount; col++) {
+        const th = el("th", {class: "align-" + aligns[col]});
+        appendInlineMarkdown(th, replaceHtmlBreaksOutsideCode(headerCells[col]), options);
+        theadRow.append(th);
+      }
+      const tbody = el("tbody");
+      i += 2;
+      while (i < lines.length) {
+        const rowLine = lines[i];
+        if (!rowLine.trim()) break;
+        if (!rowLine.trimStart().startsWith("|") && isSingleLineBlockStart(rowLine)) break;
+        const rawCells = splitTableRow(rowLine);
+        if (!rawCells) break;
+        const tr = el("tr");
+        for (let col = 0; col < colCount; col++) {
+          const td = el("td", {class: "align-" + aligns[col]});
+          if (col < rawCells.length && rawCells[col]) {
+            appendInlineMarkdown(td, replaceHtmlBreaksOutsideCode(rawCells[col]), options);
+          }
+          tr.append(td);
+        }
+        tbody.append(tr);
+        i++;
+      }
+      const table = el("table", {}, el("thead", {}, theadRow), tbody);
+      container.append(el("div", {class: "md-table-wrap"}, table));
+      continue;
+    }
     const paraLines = [];
-    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !isBlockStart(i)) {
       paraLines.push(lines[i].trimRight());
       i++;
     }
@@ -662,10 +941,7 @@ function renderMarkdown(container, raw) {
         container.append(el("p", {class: "md-section"}, standaloneBold[1]));
       } else {
         const p = el("p");
-        paraLines.forEach((part, idx) => {
-          if (idx > 0) p.append(el("br"));
-          appendInlineMarkdown(p, part);
-        });
+        appendInlineMarkdown(p, joined, options);
         container.append(p);
       }
     }
@@ -677,7 +953,13 @@ function summaryFromNotes(notes) {
   for (const raw of lines) {
     const line = raw.trim();
     if (!line || /^<!--.*-->$/.test(line) || /^(`{3,}|~{3,})/.test(line)) continue;
-    const plain = line
+    if (parseTableDelimiterRow(line) !== null) continue;
+    let candidate = line;
+    const tableCells = splitTableRow(line);
+    if (tableCells && tableCells.length) {
+      candidate = tableCells.filter(Boolean).join(" · ");
+    }
+    const plain = candidate
       .replace(/^#{1,6}\s+/, "")
       .replace(/^[-*+]\s+/, "")
       .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
@@ -687,6 +969,122 @@ function summaryFromNotes(notes) {
   }
   return "";
 }
+
+function summarizeNotificationBody(body) {
+  const lines = String(body || "").replace(/\r\n?/g, "\n").split("\n");
+  const parts = [];
+  let hasTable = false;
+  let inFence = false;
+  let totalLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const line = raw.trim();
+    if (!line || /^<!--.*-->$/.test(line)) continue;
+    if (/^(`{3,}|~{3,})/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    if (/^(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) continue;
+    if (i + 1 < lines.length) {
+      const head = splitTableRow(raw);
+      const delim = head && head.length ? parseTableDelimiterRow(lines[i + 1]) : null;
+      if (delim && delim.length === head.length) {
+        hasTable = true;
+        i++;
+        continue;
+      }
+    }
+    if (parseTableDelimiterRow(line) !== null) continue;
+    let candidate = line;
+    const tableCells = splitTableRow(raw);
+    if (tableCells && tableCells.length) {
+      hasTable = true;
+      if (parts.length) continue;
+      candidate = tableCells.filter(Boolean).join(" · ");
+    }
+    const plain = candidate
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^>\s?/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/^\d+[.)]\s+/, "")
+      .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/\\([\\`*_{}\[\]()#+\-.!~|>])/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!plain) continue;
+    if (totalLen < 180) {
+      parts.push(plain);
+      totalLen += plain.length;
+    }
+  }
+  const text = parts.join(" · ");
+  return {
+    text: text.length > 160 ? text.slice(0, 160) + "…" : text,
+    hasTable
+  };
+}
+
+function openNotificationDetail(item) {
+  if (!item) return;
+  activeNotification = item;
+  clearTimeout(copyResetTimer);
+  $("#notify-detail-copy").textContent = "复制原文";
+  const dialog = $("#notification-detail-dialog");
+  const cat = notifyCategories[item.category] || "公告消息";
+  const catEl = $("#notify-detail-category");
+  catEl.className = notifyCategoryClasses[item.category] || "tag";
+  catEl.textContent = cat;
+  const metaParts = [];
+  if (item.author) metaParts.push(item.author);
+  if (item.createdAt) metaParts.push(formatTime(item.createdAt));
+  $("#notify-detail-meta").textContent = metaParts.join(" · ");
+  $("#notify-detail-title").textContent = item.title || "";
+  const bodyBox = $("#notify-detail-body");
+  if (item.body && item.body.trim()) renderMarkdown(bodyBox, item.body, {allowHttp: true});
+  else bodyBox.replaceChildren(el("p", {}, "暂无内容。"));
+  const linkCard = $("#notify-detail-link-card");
+  const href = safeUrl(item.url, true);
+  linkCard.hidden = !href;
+  if (href) {
+    let host = href;
+    try { host = new URL(href).host || href; } catch (_) { /* keep href */ }
+    $("#notify-detail-link-label").textContent = item.linkLabel || host;
+    $("#notify-detail-link-url").textContent = item.url;
+    $("#notify-detail-link").setAttribute("href", href);
+  }
+  openDialog(dialog);
+}
+
+$("#close-notify-detail-x").addEventListener("click", () => closeDialog($("#notification-detail-dialog")));
+$("#close-notify-detail").addEventListener("click", () => closeDialog($("#notification-detail-dialog")));
+$("#notification-detail-dialog").addEventListener("click", (event) => {
+  if (event.target === event.currentTarget) closeDialog(event.currentTarget);
+});
+$("#notify-detail-copy").addEventListener("click", async () => {
+  if (!activeNotification) return;
+  const button = $("#notify-detail-copy");
+  try {
+    await navigator.clipboard.writeText(activeNotification.body || "");
+    button.textContent = "已复制";
+    clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => { button.textContent = "复制原文"; }, 1800);
+  } catch (_) {
+    button.textContent = "复制失败";
+    clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => { button.textContent = "复制原文"; }, 1800);
+  }
+});
+$("#notify-detail-delete").addEventListener("click", () => {
+  if (!activeNotification) return;
+  const target = activeNotification;
+  act("已删除通知", () => {
+    closeDialog($("#notification-detail-dialog"));
+    activeNotification = null;
+    return api("/admin/api/notifications/" + target.id, {method: "DELETE"});
+  }, `删除通知「${target.title}」？`);
+});
 
 function displayVersion(ver) {
   if (!ver) return "";
@@ -714,13 +1112,13 @@ function openServerUpdateDialog(info) {
   const href = safeHttpsUrl(info.releaseUrl);
   link.hidden = !href;
   if (href) link.setAttribute("href", href);
-  dialog.showModal();
+  openDialog(dialog);
 }
 
-$("#close-update-x").addEventListener("click", () => $("#server-update-dialog").close());
-$("#close-update-dialog").addEventListener("click", () => $("#server-update-dialog").close());
+$("#close-update-x").addEventListener("click", () => closeDialog($("#server-update-dialog")));
+$("#close-update-dialog").addEventListener("click", () => closeDialog($("#server-update-dialog")));
 $("#server-update-dialog").addEventListener("click", (event) => {
-  if (event.target === event.currentTarget) event.currentTarget.close();
+  if (event.target === event.currentTarget) closeDialog(event.currentTarget);
 });
 
 function renderServerUpdateBanner(info) {
@@ -1153,17 +1551,30 @@ const loaders = {
     if (!list.length) return emptyRow(tbody, 6, "暂无已推送的系统消息");
     tbody.replaceChildren(...list.map((n) => {
       const cat = notifyCategories[n.category] || "公告消息";
-      const contentCell = el("td", {class: "wrap pre"}, n.body);
-      if (n.url) {
-        contentCell.append(el("span", {class: "sub"}, (n.linkLabel ? `[${n.linkLabel}] ` : "") + n.url));
+      const catClass = notifyCategoryClasses[n.category] || "tag";
+      const summary = summarizeNotificationBody(n.body);
+      const summaryBtn = el("button", {type: "button", class: "notify-summary-btn", onclick: () => openNotificationDetail(n)},
+        el("span", {class: "notify-excerpt"}, summary.text || "（空白消息）")
+      );
+      const contentCell = el("td", {class: "notify-summary-cell"}, summaryBtn);
+      if (summary.hasTable || n.url) {
+        const meta = el("div", {class: "notify-summary-meta"});
+        if (summary.hasTable) meta.append(el("span", {class: "notify-chip"}, "含表格"));
+        if (n.url) meta.append(el("span", {class: "sub"}, (n.linkLabel ? `[${n.linkLabel}] ` : "") + n.url));
+        contentCell.append(meta);
       }
       return el("tr", {},
-        el("td", {}, el("span", {class: "tag"}, cat)),
-        el("td", {class: "wrap"}, n.title),
+        el("td", {}, el("span", {class: catClass}, cat)),
+        el("td", {class: "notify-title-cell"},
+          el("button", {type: "button", class: "notify-title-btn", onclick: () => openNotificationDetail(n)}, n.title)
+        ),
         contentCell,
         el("td", {}, n.author || "—"),
         el("td", {}, formatTime(n.createdAt)),
-        el("td", {class: "actions"}, el("button", {class: "small danger", onclick: () => act("已删除通知", () => api("/admin/api/notifications/" + n.id, {method: "DELETE"}), `删除通知「${n.title}」？`)}, "删除"))
+        el("td", {class: "actions"},
+          el("button", {type: "button", class: "small ghost", onclick: () => openNotificationDetail(n)}, "查看"),
+          el("button", {type: "button", class: "small danger", onclick: () => act("已删除通知", () => api("/admin/api/notifications/" + n.id, {method: "DELETE"}), `删除通知「${n.title}」？`)}, "删除")
+        )
       );
     }));
   },
@@ -1296,6 +1707,39 @@ const loaders = {
   }
 };
 
+function updateNotifyCharCount() {
+  const textarea = $("#notify-form").elements.body;
+  const counter = $("#notify-char-count");
+  const len = Array.from(textarea.value || "").length;
+  counter.textContent = `${len} / 2000`;
+  counter.classList.toggle("warn", len >= 1800);
+}
+
+function setNotifyPreview(show) {
+  const form = $("#notify-form");
+  const textarea = form.elements.body;
+  const preview = $("#notify-preview");
+  const editBtn = $("#notify-mode-edit");
+  const previewBtn = $("#notify-mode-preview");
+  notifyPreviewing = Boolean(show);
+  textarea.hidden = notifyPreviewing;
+  textarea.required = !notifyPreviewing;
+  preview.hidden = !notifyPreviewing;
+  editBtn.classList.toggle("active", !notifyPreviewing);
+  editBtn.setAttribute("aria-pressed", String(!notifyPreviewing));
+  previewBtn.classList.toggle("active", notifyPreviewing);
+  previewBtn.setAttribute("aria-pressed", String(notifyPreviewing));
+  if (notifyPreviewing) {
+    const raw = textarea.value.trim();
+    if (raw) renderMarkdown(preview, raw, {allowHttp: true});
+    else preview.replaceChildren(el("span", {class: "empty-preview"}, "暂无内容可预览"));
+  }
+}
+
+$("#notify-form").elements.body.addEventListener("input", updateNotifyCharCount);
+$("#notify-mode-edit").addEventListener("click", () => setNotifyPreview(false));
+$("#notify-mode-preview").addEventListener("click", () => setNotifyPreview(true));
+
 $("#notify-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -1305,11 +1749,19 @@ $("#notify-form").addEventListener("submit", async (event) => {
   const body = form.elements.body.value.trim();
   const url = form.elements.url.value.trim();
   const linkLabel = form.elements.linkLabel.value.trim();
-  if (!title || !body) return;
+  if (!body) {
+    if (notifyPreviewing) setNotifyPreview(false);
+    form.elements.body.focus();
+    form.reportValidity();
+    return;
+  }
+  if (!title) return;
   button.disabled = true;
   try {
     await api("/admin/api/notifications", {method: "POST", body: {category, title, body, url, linkLabel}});
     form.reset();
+    updateNotifyCharCount();
+    setNotifyPreview(false);
     setStatus("消息已推送给当前服务器所有用户", true);
     await loaders.notifications();
   } catch (error) {
@@ -1337,7 +1789,7 @@ $("#next").addEventListener("click", () => { eventOffset += eventLimit; show("ev
 if (token) {
   enter().catch((error) => {
     token = "";
-    sessionStorage.removeItem(tokenKey);
+    writeStorage(tokenKey, "");
     showSignIn(error.status === 401 ? "" : error.message);
   });
 } else {

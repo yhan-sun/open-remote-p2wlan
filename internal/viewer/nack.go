@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pepedd864/open-remote/internal/hostio"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -41,6 +42,7 @@ type gapNACK struct {
 	started       bool
 	highest       uint16
 	retryInterval time.Duration
+	reorderWait   time.Duration
 	gaps          []nackGap // by sequence number; due times rise too, except for retries
 }
 
@@ -48,6 +50,16 @@ type gapNACK struct {
 // retries are not exhausted in 61 ms during a Wi-Fi RTT spike.
 func (g *gapNACK) setRTT(rtt time.Duration) {
 	g.retryInterval = max(nackInterval, min(75*time.Millisecond, rtt/2))
+}
+
+// setReorderWait tunes the initial wait before the first NACK of a missing
+// packet (e.g. giving active Reed-Solomon parity a few milliseconds to arrive
+// on high-RTT links so recovered packets never trigger futile RTX traffic).
+func (g *gapNACK) setReorderWait(wait time.Duration) {
+	if wait < nackReorderWait {
+		wait = nackReorderWait
+	}
+	g.reorderWait = wait
 }
 
 // pruneBefore drops missing sequence numbers older than next once the video
@@ -85,8 +97,12 @@ func (g *gapNACK) note(seq uint16, now time.Time) {
 	if ahead > maxHighRateReorder/2 { // a new stream, not a gap
 		g.gaps = g.gaps[:0]
 	} else {
+		wait := g.reorderWait
+		if wait < nackReorderWait {
+			wait = nackReorderWait
+		}
 		for missing := g.highest + 1; missing != seq; missing++ {
-			g.gaps = append(g.gaps, nackGap{seq: missing, due: now.Add(nackReorderWait)})
+			g.gaps = append(g.gaps, nackGap{seq: missing, due: now.Add(wait)})
 		}
 	}
 	g.highest = seq
@@ -143,16 +159,19 @@ func requestVideoRepairs(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, s
 // of the next one, a whole frame interval late.
 type repairTap struct {
 	interceptor.NoOp
+	fec  *fecReceiver
 	mu   sync.Mutex
 	subs map[uint32]chan *rtp.Packet // by RTX SSRC
 }
 
 type repairTapKey struct{}
 
-type repairTapFactory struct{}
+type repairTapFactory struct {
+	fec *fecReceiver
+}
 
-func (repairTapFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
-	return &repairTap{subs: make(map[uint32]chan *rtp.Packet)}, nil
+func (f repairTapFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
+	return &repairTap{fec: f.fec, subs: make(map[uint32]chan *rtp.Packet)}, nil
 }
 
 func (t *repairTap) BindRemoteStream(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
@@ -160,28 +179,67 @@ func (t *repairTap) BindRemoteStream(info *interceptor.StreamInfo, reader interc
 		return reader
 	}
 	return interceptor.RTPReaderFunc(func(b []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-		n, a, err := reader.Read(b, a)
-		if err != nil {
-			return n, a, err
-		}
-		t.mu.Lock()
-		out := t.subs[info.SSRC]
-		t.mu.Unlock()
-		if out != nil {
-			if packet := repairedPacket(b[:n]); packet != nil {
-				select {
-				case out <- packet:
-				default: // Pion's own queue still has it
-				}
+		for {
+			n, a, err := reader.Read(b, a)
+			if err != nil {
+				return n, a, err
 			}
+			// Intercept RTP-carried OpenRemote FEC packets on the RTX SSRC before
+			// Pion's RFC 4588 handler sees them. TWCC has already recorded arrival.
+			if n >= 12 && b[1]&0x7F == hostio.FECRTPPayloadType {
+				if payload := rtpPayloadSlice(b[:n]); len(payload) > 0 && t.fec != nil {
+					t.fec.onFEC(payload)
+				}
+				continue
+			}
+			t.mu.Lock()
+			out := t.subs[info.SSRC]
+			t.mu.Unlock()
+			if out != nil {
+				if packet := repairedPacket(b[:n]); packet != nil {
+					select {
+					case out <- packet:
+					default: // Pion's own queue still has it
+					}
+				}
+				return n, a, nil
+			}
+			if a == nil {
+				a = make(interceptor.Attributes, 1)
+			}
+			a.Set(repairTapKey{}, t)
 			return n, a, nil
 		}
-		if a == nil {
-			a = make(interceptor.Attributes, 1)
-		}
-		a.Set(repairTapKey{}, t)
-		return n, a, nil
 	})
+}
+
+func rtpPayloadSlice(raw []byte) []byte {
+	if len(raw) < 12 {
+		return nil
+	}
+	off := 12 + 4*int(raw[0]&0x0F)
+	if raw[0]&0x10 != 0 {
+		if off+4 > len(raw) {
+			return nil
+		}
+		extWords := int(binary.BigEndian.Uint16(raw[off+2 : off+4]))
+		off += 4 + 4*extWords
+	}
+	end := len(raw)
+	if raw[0]&0x20 != 0 {
+		if end <= off {
+			return nil
+		}
+		pad := int(raw[end-1])
+		if pad == 0 || end-pad < off {
+			return nil
+		}
+		end -= pad
+	}
+	if off >= end {
+		return nil
+	}
+	return raw[off:end]
 }
 
 // repairsFor finds the tap through a media packet's attributes. Packets come

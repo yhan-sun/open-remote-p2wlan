@@ -11,25 +11,77 @@ package main
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern JavaVM *g_openremote_vm;
 
-static JNIEnv *openremote_jni_attach(void) {
+static JNIEnv *openremote_jni_attach_if_needed(int *attached) {
+	if (attached != NULL) {
+		*attached = 0;
+	}
 	if (g_openremote_vm == NULL) return NULL;
 	JNIEnv *env = NULL;
-	if ((*g_openremote_vm)->GetEnv(g_openremote_vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
+	jint rc = (*g_openremote_vm)->GetEnv(g_openremote_vm, (void **)&env, JNI_VERSION_1_6);
+	if (rc == JNI_OK) {
 		return env;
+	}
+	if (rc != JNI_EDETACHED) {
+		return NULL;
 	}
 	if ((*g_openremote_vm)->AttachCurrentThread(g_openremote_vm, &env, NULL) != 0) {
 		return NULL;
 	}
+	if (attached != NULL) {
+		*attached = 1;
+	}
 	return env;
 }
 
-static void openremote_jni_detach(void) {
-	if (g_openremote_vm != NULL) {
+static void openremote_jni_detach_if_needed(int attached) {
+	if (attached && g_openremote_vm != NULL) {
 		(*g_openremote_vm)->DetachCurrentThread(g_openremote_vm);
 	}
+}
+
+static JNIEnv *openremote_jni_attach(void) {
+	return openremote_jni_attach_if_needed(NULL);
+}
+
+static void openremote_jni_detach(void) {
+	openremote_jni_detach_if_needed(1);
+}
+
+static jmethodID openremote_jni_find_collect_ifaces(JNIEnv *env, jclass cls) {
+	if (env == NULL || cls == NULL) return NULL;
+	jmethodID mid = (*env)->GetStaticMethodID(env, cls, "collectNetworkInterfacesJson", "()Ljava/lang/String;");
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		return NULL;
+	}
+	return mid;
+}
+
+static char *openremote_jni_collect_ifaces(jclass cls, jmethodID mid) {
+	if (cls == NULL || mid == NULL) return NULL;
+	int attached = 0;
+	JNIEnv *env = openremote_jni_attach_if_needed(&attached);
+	if (env == NULL) return NULL;
+	jstring jstr = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		jstr = NULL;
+	}
+	char *out = NULL;
+	if (jstr != NULL) {
+		const char *utf = (*env)->GetStringUTFChars(env, jstr, NULL);
+		if (utf != NULL) {
+			out = strdup(utf);
+			(*env)->ReleaseStringUTFChars(env, jstr, utf);
+		}
+		(*env)->DeleteLocalRef(env, jstr);
+	}
+	openremote_jni_detach_if_needed(attached);
+	return out;
 }
 
 static jobject openremote_jni_new_global_ref(JNIEnv *env, jobject obj) {
@@ -98,13 +150,16 @@ static void openremote_jni_release_bytes(JNIEnv *env, jbyteArray arr, jbyte *ele
 import "C"
 
 import (
+	"errors"
 	"runtime"
 	"sync"
 	"unsafe"
 
 	"github.com/pepedd864/open-remote/internal/hostio"
 	"github.com/pepedd864/open-remote/internal/mobileviewer"
+	"github.com/pepedd864/open-remote/internal/rtc"
 	sigclient "github.com/pepedd864/open-remote/internal/signal/client"
+	"github.com/pion/transport/v5"
 )
 
 type jniFrame struct {
@@ -112,10 +167,57 @@ type jniFrame struct {
 	data []byte
 }
 
+var (
+	netProviderMu  sync.Mutex
+	netCoreClass   C.jclass
+	netCollectMID  C.jmethodID
+	netProviderSet bool
+)
+
+func registerAndroidNetworkProvider(env *C.JNIEnv, cls C.jclass) {
+	if env == nil || cls == 0 {
+		return
+	}
+	netProviderMu.Lock()
+	defer netProviderMu.Unlock()
+	if netProviderSet {
+		return
+	}
+	mid := C.openremote_jni_find_collect_ifaces(env, cls)
+	if mid == nil {
+		return
+	}
+	globalCls := C.jclass(C.openremote_jni_new_global_ref(env, C.jobject(cls)))
+	if globalCls == 0 {
+		return
+	}
+	netCoreClass = globalCls
+	netCollectMID = mid
+	netProviderSet = true
+	rtc.SetPlatformInterfaceProvider(func() ([]*transport.Interface, error) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		raw := C.openremote_jni_collect_ifaces(netCoreClass, netCollectMID)
+		if raw == nil {
+			return nil, errors.New("android interface provider unavailable")
+		}
+		defer C.free(unsafe.Pointer(raw))
+		return rtc.ParsePlatformInterfaces([]byte(C.GoString(raw)))
+	})
+}
+
+//export Java_org_openremote_native_1plugin_OpenRemoteViewerCore_nativeInitNetworkProvider
+func Java_org_openremote_native_1plugin_OpenRemoteViewerCore_nativeInitNetworkProvider(
+	env *C.JNIEnv, cls C.jclass,
+) {
+	registerAndroidNetworkProvider(env, cls)
+}
+
 //export Java_org_openremote_native_1plugin_OpenRemoteViewerCore_nativePrepareInitial
 func Java_org_openremote_native_1plugin_OpenRemoteViewerCore_nativePrepareInitial(
 	env *C.JNIEnv, cls C.jclass, origin C.jstring, network C.jlong,
 ) {
+	registerAndroidNetworkProvider(env, cls)
 	if origin == 0 || network == 0 {
 		return
 	}
@@ -132,7 +234,7 @@ func Java_org_openremote_native_1plugin_OpenRemoteViewerCore_nativePrepareInitia
 func Java_org_openremote_native_1plugin_OpenRemoteViewerCore_nativeStart(
 	env *C.JNIEnv, cls C.jclass, origin C.jstring, codecs C.jstring, listener C.jobject,
 ) C.jlong {
-	_ = cls
+	registerAndroidNetworkProvider(env, cls)
 	if origin == 0 || listener == 0 {
 		return 0
 	}

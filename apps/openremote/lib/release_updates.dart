@@ -343,6 +343,7 @@ class ReleaseUpdates extends ChangeNotifier {
   String? _downloadTag;
   String? _checksum;
 
+  PackageInfo? _lastQueriedBuild;
   UpdateStatus status = UpdateStatus.idle;
   UpdateTransfer transfer = UpdateTransfer.idle;
   int? downloadPercent;
@@ -392,8 +393,21 @@ class ReleaseUpdates extends ChangeNotifier {
   bool get supportsRemoteInstall => canDownload && !isAndroid && !isLinux;
   bool get previousInstallFailed =>
       (canDownload || isLinux) && _installer.previousInstallFailed;
+  Future<PackageInfo> _readCurrentInstalledBuild() async {
+    if (installedBuild != null &&
+        !identical(installedBuild, _lastQueriedBuild)) {
+      return installedBuild!;
+    }
+    final build = await _installedBuild();
+    if (!_disposed) {
+      _lastQueriedBuild = build;
+      installedBuild = build;
+    }
+    return build;
+  }
+
   Future<PackageInfo> readInstalledBuild() async =>
-      installedBuild ??= await _installedBuild();
+      installedBuild ?? await _readCurrentInstalledBuild();
   bool get busy => switch (transfer) {
     UpdateTransfer.downloading ||
     UpdateTransfer.preparing ||
@@ -401,7 +415,7 @@ class ReleaseUpdates extends ChangeNotifier {
     _ => false,
   };
   bool get canInstall =>
-      _stage != null || ((isAndroid || _linuxReady) && _archive != null);
+      _archive != null && (_stage != null || isAndroid || _linuxReady);
   String? get downloadedArchivePath => _archive?.path;
   bool get isLinuxPkexecMissing =>
       isLinux &&
@@ -466,6 +480,7 @@ class ReleaseUpdates extends ChangeNotifier {
 
   Future<void> _check() async {
     final previousStatus = status;
+    final previousReleaseTag = release?.tag;
     status = UpdateStatus.checking;
     notifyListeners();
     try {
@@ -477,9 +492,8 @@ class ReleaseUpdates extends ChangeNotifier {
         _linuxAutoInstall = await _installer.canInstallLinuxDeb();
         if (_disposed) return;
       }
-      final build = installedBuild ?? await _installedBuild();
+      final build = await _readCurrentInstalledBuild();
       if (_disposed) return;
-      installedBuild = build;
       final version = Version.parse(build.version);
       final signed = _customBaseUri != null
           ? null
@@ -573,35 +587,52 @@ class ReleaseUpdates extends ChangeNotifier {
       }
       if (_disposed) return;
       _checkFailures = 0;
-      // Keep a prepared installer pinned unless the feed explicitly
-      // withdraws it or raises the minimum beyond its version.
-      final prepared = _policyVersion(_downloadTag);
-      if (_archive != null && prepared != null) {
-        if (withdrawn.contains(prepared) ||
-            (minimum != null && prepared < minimum)) {
-          final stage = _stage;
-          final archive = _archive!;
-          _stage = null;
-          _archive = null;
-          _linuxReady = false;
-          _downloadTag = null;
-          _checksum = null;
-          downloadPercent = null;
-          transfer = UpdateTransfer.idle;
-          transferError = null;
-          await _remove(stage);
-          await _deleteFile(archive);
-          if (_disposed) return;
-        } else {
-          newest = release;
-        }
-      }
       minimumVersion = minimum;
       installedYanked = withdrawn.contains(version);
       if (!installedYanked) _yankDismissed = false;
       if (minimum != null && newest != null && newest.version < minimum) {
         newest = null;
       }
+
+      // Always follow the newest valid release from the feed. Reuse a prepared
+      // single-file package only when it still matches that release and exists
+      // on disk; otherwise discard it and its resume metadata. Full file
+      // integrity is re-verified in download() and right before install().
+      final hasPrepared =
+          _archive != null ||
+          _downloadTag != null ||
+          _stage != null ||
+          _linuxReady;
+      Future<void>? staleCleanup;
+      if (hasPrepared) {
+        final expectedDigest =
+            newest?.sha256?.toLowerCase() ?? _checksum?.toLowerCase();
+        final digestMatches =
+            _checksum != null &&
+            expectedDigest != null &&
+            (newest?.sha256 == null ||
+                newest!.sha256!.toLowerCase() == _checksum!.toLowerCase());
+        final canReuse =
+            canDownload &&
+            newest != null &&
+            _downloadTag == newest.tag &&
+            !withdrawn.contains(newest.version) &&
+            (minimum == null || newest.version >= minimum) &&
+            digestMatches &&
+            _archive != null &&
+            _safeFileExistsSync(_archive!) &&
+            (_stage == null || _safeDirExistsSync(_stage!));
+        if (!canReuse) {
+          staleCleanup = _clearPreparedState(deleteDiskCache: true);
+        }
+      } else if (previousReleaseTag != null &&
+          previousReleaseTag != newest?.tag &&
+          transfer == UpdateTransfer.failed) {
+        transfer = UpdateTransfer.idle;
+        transferError = null;
+        downloadPercent = null;
+      }
+
       release = newest;
       installedRelease = current;
       status = newest == null
@@ -615,8 +646,12 @@ class ReleaseUpdates extends ChangeNotifier {
         'result': status.name,
         'version': ?newest?.version.toString(),
       });
+      if (staleCleanup != null) {
+        await staleCleanup;
+        if (_disposed) return;
+      }
       if (canDownload) {
-        await _cleanStalePartial(newest?.tag, version);
+        await _cleanStalePartial(newest, version);
       }
     } catch (error) {
       if (_disposed) return;
@@ -660,8 +695,37 @@ class ReleaseUpdates extends ChangeNotifier {
     if (_disposed) return;
     var staging = false;
     try {
+      if (_archive != null && _downloadTag == selected.tag) {
+        final expected =
+            selected.sha256?.toLowerCase() ?? _checksum?.toLowerCase();
+        final valid =
+            expected != null &&
+            _checksum != null &&
+            (selected.sha256 == null ||
+                selected.sha256!.toLowerCase() == _checksum!.toLowerCase()) &&
+            await _safeFileExists(_archive!) &&
+            await _safeSha256File(_archive!) == expected;
+        if (_disposed) return;
+        if (!valid) {
+          final staleArchive = _archive!;
+          _archive = null;
+          _downloadTag = null;
+          _checksum = null;
+          downloadPercent = null;
+          await _deleteFile(staleArchive);
+        }
+      } else if (_archive != null ||
+          _downloadTag != null ||
+          _stage != null ||
+          _linuxReady) {
+        await _clearPreparedState(deleteDiskCache: true);
+        if (_disposed) return;
+      }
+
       if (_downloadTag != selected.tag || _archive == null) {
-        _download ??= await _installer.downloadDirectory();
+        if (_download == null || !await _safeDirExists(_download!)) {
+          _download = await _installer.downloadDirectory();
+        }
         final dir = _download!;
         final finalFile = File.fromUri(dir.uri.resolve(asset));
         final partFile = File.fromUri(dir.uri.resolve('$asset.part'));
@@ -671,6 +735,13 @@ class ReleaseUpdates extends ChangeNotifier {
         if (meta != null && (meta.tag != selected.tag || meta.asset != asset)) {
           await _deletePartialFiles(partFile, metaFile, finalFile);
           meta = null;
+          downloadPercent = null;
+        } else if (meta == null &&
+            (await _safeFileExists(partFile) ||
+                await _safeFileExists(metaFile))) {
+          await _deleteFile(partFile);
+          await _deleteFile(metaFile);
+          await _deleteFile(File('${metaFile.path}.tmp'));
           downloadPercent = null;
         }
         if (meta != null && await partFile.exists()) {
@@ -691,11 +762,15 @@ class ReleaseUpdates extends ChangeNotifier {
         _setTransfer(UpdateTransfer.downloading);
 
         final digest =
-            selected.sha256 ?? await _expectedChecksum(selected.tag, asset);
+            (selected.sha256 ?? await _expectedChecksum(selected.tag, asset))
+                .toLowerCase();
         if (_disposed) return;
 
-        if (!await partFile.exists() && await finalFile.exists()) {
-          if (await _sha256File(finalFile) == digest) {
+        if (await _safeFileExists(finalFile)) {
+          if (await _safeSha256File(finalFile) == digest) {
+            await _deleteFile(partFile);
+            await _deleteFile(metaFile);
+            await _deleteFile(File('${metaFile.path}.tmp'));
             downloadPercent = 100;
             _archive = finalFile;
             _downloadTag = selected.tag;
@@ -706,7 +781,10 @@ class ReleaseUpdates extends ChangeNotifier {
         }
 
         if (_archive == null) {
-          if (meta == null || meta.sha256 != digest) {
+          if (meta == null ||
+              meta.tag != selected.tag ||
+              meta.asset != asset ||
+              meta.sha256 != digest) {
             await _deletePartialFiles(partFile, metaFile, finalFile);
             meta = _DownloadMetadata(
               tag: selected.tag,
@@ -783,6 +861,9 @@ class ReleaseUpdates extends ChangeNotifier {
       if (_disposed) return;
       if (isAndroid) {
         await _offerAndroid();
+        if (_disposed || !canInstall || transfer == UpdateTransfer.failed) {
+          return;
+        }
       } else if (isLinux) {
         staging = true;
         _setTransfer(UpdateTransfer.preparing);
@@ -836,11 +917,14 @@ class ReleaseUpdates extends ChangeNotifier {
       await _offerAndroid();
       return;
     }
+    _setTransfer(UpdateTransfer.installing);
+    if (!await _verifyBeforeInstall(requireStage: !isLinux)) {
+      return;
+    }
     if (isLinux) {
       await _installLinux(prepareToQuit);
       return;
     }
-    _setTransfer(UpdateTransfer.installing);
     _handoff = true;
     log('update_install', {'version': ?_downloadTag?.substring(1)});
     try {
@@ -856,7 +940,6 @@ class ReleaseUpdates extends ChangeNotifier {
     final archive = _archive;
     final download = _download;
     if (archive == null || download == null) return;
-    _setTransfer(UpdateTransfer.installing);
     _handoff = true;
     try {
       final outcome = await _installer.installLinuxDeb(
@@ -898,6 +981,9 @@ class ReleaseUpdates extends ChangeNotifier {
 
   Future<void> _offerAndroid() async {
     _setTransfer(UpdateTransfer.installing);
+    if (!await _verifyBeforeInstall(requireStage: false)) {
+      return;
+    }
     try {
       final permission = await _installer.requestAndroidInstall(
         _archive!,
@@ -911,6 +997,139 @@ class ReleaseUpdates extends ChangeNotifier {
         UpdateTransfer.failed,
         error is PlatformException ? error.code : 'update_install_failed',
       );
+    }
+  }
+
+  Future<bool> _verifyBeforeInstall({required bool requireStage}) async {
+    final build = await _readCurrentInstalledBuild();
+    if (_disposed) return false;
+    final currentVersion = Version.parse(build.version);
+    final selected = release;
+    final downloadTag = _downloadTag;
+    final targetVersion = _policyVersion(downloadTag);
+    final minimum = minimumVersion;
+
+    if (selected == null ||
+        downloadTag == null ||
+        targetVersion == null ||
+        downloadTag != selected.tag ||
+        selected.version <= currentVersion ||
+        targetVersion <= currentVersion ||
+        (minimum != null && targetVersion < minimum)) {
+      log('update_install', {
+        'result': 'failed',
+        'version': ?targetVersion?.toString(),
+        'reason': 'outdated',
+      });
+      await _clearPreparedState(deleteDiskCache: true);
+      if (_disposed) return false;
+      final selectedValid =
+          selected != null &&
+          selected.version > currentVersion &&
+          (minimum == null || selected.version >= minimum);
+      if (!selectedValid) {
+        release = null;
+        if (selected != null && selected.version <= currentVersion) {
+          installedYanked = false;
+        }
+        status = (installedYanked || updateRequired)
+            ? UpdateStatus.unavailable
+            : UpdateStatus.current;
+      } else {
+        status = canDownload
+            ? UpdateStatus.available
+            : UpdateStatus.externalAvailable;
+      }
+      notifyListeners();
+      return false;
+    }
+
+    final archive = _archive;
+    final releaseDigest = selected.sha256?.toLowerCase();
+    final cachedDigest = _checksum?.toLowerCase();
+    final digestConflict =
+        releaseDigest != null &&
+        cachedDigest != null &&
+        releaseDigest != cachedDigest;
+    final expectedDigest = releaseDigest ?? cachedDigest;
+    final stage = _stage;
+    final download = _download;
+
+    String? integrityFailureReason;
+    if (digestConflict ||
+        expectedDigest == null ||
+        !_sha256Pattern.hasMatch(expectedDigest)) {
+      integrityFailureReason = 'checksum';
+    } else if (archive == null || !await _safeFileExists(archive)) {
+      integrityFailureReason = 'disk';
+    } else if (requireStage &&
+        (stage == null ||
+            download == null ||
+            !await _safeDirExists(stage) ||
+            !await _safeDirExists(download))) {
+      integrityFailureReason = 'disk';
+    } else if (isLinux &&
+        (!_linuxReady || download == null || !await _safeDirExists(download))) {
+      integrityFailureReason = 'disk';
+    } else {
+      final actualDigest = await _safeSha256File(archive);
+      if (_disposed) return false;
+      if (actualDigest == null) {
+        integrityFailureReason = 'disk';
+      } else if (actualDigest.toLowerCase() != expectedDigest) {
+        integrityFailureReason = 'checksum';
+      }
+    }
+
+    if (integrityFailureReason != null) {
+      log('update_install', {
+        'result': 'failed',
+        'version': targetVersion.toString(),
+        'reason': integrityFailureReason,
+      });
+      await _clearPreparedState(deleteDiskCache: true);
+      if (_disposed) return false;
+      _setTransfer(UpdateTransfer.failed, 'update_download_failed');
+      return false;
+    }
+
+    return true;
+  }
+
+  Future<void> _clearPreparedState({bool deleteDiskCache = true}) async {
+    final stage = _stage;
+    final archive = _archive;
+    _stage = null;
+    _archive = null;
+    _linuxReady = false;
+    _downloadTag = null;
+    _checksum = null;
+    downloadPercent = null;
+    transfer = UpdateTransfer.idle;
+    transferError = null;
+    if (!deleteDiskCache) return;
+    await _remove(stage);
+    if (archive != null) {
+      await _deletePartialFiles(
+        File('${archive.path}.part'),
+        File('${archive.path}.part.json'),
+        archive,
+      );
+    }
+    final asset = _packageName;
+    final dir =
+        archive?.parent ??
+        _download ??
+        await _installer.existingDownloadDirectory();
+    if (dir != null) {
+      if (asset != null) {
+        await _deletePartialFiles(
+          File.fromUri(dir.uri.resolve('$asset.part')),
+          File.fromUri(dir.uri.resolve('$asset.part.json')),
+          File.fromUri(dir.uri.resolve(asset)),
+        );
+      }
+      await _removeIfEmpty(dir);
     }
   }
 
@@ -1226,7 +1445,7 @@ class ReleaseUpdates extends ChangeNotifier {
   }
 
   Future<void> _cleanStalePartial(
-    String? activeTag,
+    AppRelease? activeRelease,
     Version installedVersion,
   ) async {
     await _previousCleanup;
@@ -1246,36 +1465,68 @@ class ReleaseUpdates extends ChangeNotifier {
       await _removeIfEmpty(dir);
       if (!await dir.exists()) return;
     }
+    final activeTag = activeRelease?.tag;
+    final activeDigest = activeRelease?.sha256?.toLowerCase();
     final finalFile = File.fromUri(dir.uri.resolve(asset));
     final partFile = File.fromUri(dir.uri.resolve('$asset.part'));
     final metaFile = File.fromUri(dir.uri.resolve('$asset.part.json'));
+
+    if (_archive != null && _downloadTag == activeTag) {
+      await _deleteFile(partFile);
+      await _deleteFile(metaFile);
+      await _deleteFile(File('${metaFile.path}.tmp'));
+      return;
+    }
+
     final meta = await _readMetadata(metaFile);
 
-    var stale = false;
+    var stalePartial = false;
     if (meta == null) {
-      if (await partFile.exists() || await metaFile.exists()) {
-        stale = true;
+      if (await _safeFileExists(partFile) || await _safeFileExists(metaFile)) {
+        stalePartial = true;
       }
     } else if (meta.asset != asset) {
-      stale = true;
-    } else if (activeTag != null && meta.tag != activeTag) {
-      stale = true;
-    } else if (activeTag == null && _tagPattern.hasMatch(meta.tag)) {
+      stalePartial = true;
+    } else if (activeTag == null || meta.tag != activeTag) {
+      stalePartial = true;
+    } else if (activeDigest != null && meta.sha256 != activeDigest) {
+      stalePartial = true;
+    } else if (_tagPattern.hasMatch(meta.tag)) {
       final metaVersion = Version.parse(meta.tag.substring(1));
       if (metaVersion <= installedVersion) {
-        stale = true;
+        stalePartial = true;
       }
     }
 
-    if (stale) {
-      await _deletePartialFiles(partFile, metaFile, finalFile);
+    var staleFinal = false;
+    if (await _safeFileExists(finalFile)) {
+      if (activeTag == null || stalePartial) {
+        staleFinal = true;
+      } else if (activeDigest != null &&
+          await _safeSha256File(finalFile) != activeDigest) {
+        staleFinal = true;
+      }
+    }
+
+    if (stalePartial) {
+      await _deleteFile(partFile);
+      await _deleteFile(metaFile);
+      await _deleteFile(File('${metaFile.path}.tmp'));
+    }
+    if (staleFinal) {
+      await _deleteFile(finalFile);
+    }
+    if (stalePartial || staleFinal) {
       await _removeIfEmpty(dir);
       if (_downloadTag != null && _downloadTag != activeTag) {
         _downloadTag = null;
         _checksum = null;
         _archive = null;
+        _linuxReady = false;
       }
-      downloadPercent = null;
+      if (stalePartial || (_archive == null && staleFinal)) {
+        downloadPercent = null;
+      }
       if (transfer == UpdateTransfer.failed) {
         transfer = UpdateTransfer.idle;
         transferError = null;
@@ -1324,6 +1575,46 @@ class ReleaseUpdates extends ChangeNotifier {
 
   static Future<String> _sha256File(File file) async =>
       (await sha256.bind(file.openRead()).first).toString();
+
+  static Future<String?> _safeSha256File(File file) async {
+    try {
+      return await _sha256File(file);
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  static bool _safeFileExistsSync(File file) {
+    try {
+      return file.existsSync();
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  static bool _safeDirExistsSync(Directory dir) {
+    try {
+      return dir.existsSync();
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  static Future<bool> _safeFileExists(File file) async {
+    try {
+      return await file.exists();
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  static Future<bool> _safeDirExists(Directory dir) async {
+    try {
+      return await dir.exists();
+    } on FileSystemException {
+      return false;
+    }
+  }
 
   static Future<_DownloadMetadata?> _readMetadata(File file) async {
     try {

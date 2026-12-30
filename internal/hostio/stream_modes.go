@@ -68,7 +68,7 @@ func ValidStreamModes(modes []StreamMode) bool {
 
 func ValidStreamFPS(fps int) bool {
 	switch fps {
-	case 15, 30, 45, 60, 90, 120, 144, 165, 240:
+	case 15, 30, 45, 60, 75, 90, 120, 144, 165, 188, 200, 240:
 		return true
 	}
 	return false

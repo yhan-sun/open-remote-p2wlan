@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
 import 'package:material_ui/material_ui.dart';
 import 'package:qr/qr.dart';
 
@@ -297,34 +298,80 @@ class ORIconTabs extends StatelessWidget {
   }
 }
 
-/// Keyboard shortcut caps: ⌃ ⌥ ⌘ K.
+/// Keyboard shortcut caps. Use the same Apple glyphs in settings, menus
+/// and the in-session lock notice, including when a label arrives via IPC.
 class ORKeyCaps extends StatelessWidget {
-  const ORKeyCaps({super.key, required this.keys});
+  const ORKeyCaps({super.key, required this.keys}) : _ink = null, compact = false;
+
+  ORKeyCaps.mac(String shortcut, {super.key, required Color color, this.compact = false})
+      : keys = shortcut.startsWith('fn ')
+            ? ['fn', shortcut.substring(3)]
+            : [for (final match in _macKeys.allMatches(shortcut)) match[0]!],
+        _ink = color;
+
+  // Split modifiers only. F12, Space and other named keys stay on one cap.
+  static final _macKeys = RegExp(r'[⌃⌥⇧⌘]|[^⌃⌥⇧⌘]+');
+  static const _symbols = {
+    '⌃': (CupertinoIcons.control, 'Control'),
+    '⌥': (CupertinoIcons.option, 'Option'),
+    '⇧': (CupertinoIcons.shift, 'Shift'),
+    '⌘': (CupertinoIcons.command, 'Command'),
+    '↩': (CupertinoIcons.return_icon, 'Return'),
+    '⇥': (CupertinoIcons.arrow_right_to_line, 'Tab'),
+    '⌫': (CupertinoIcons.delete_left, 'Backspace'),
+    '⌦': (CupertinoIcons.delete_right, 'Delete'),
+    'Caps Lock ⇪': (CupertinoIcons.capslock, 'Caps Lock'),
+    '↑': (CupertinoIcons.arrow_up, 'Up'),
+    '↓': (CupertinoIcons.arrow_down, 'Down'),
+    '←': (CupertinoIcons.arrow_left, 'Left'),
+    '→': (CupertinoIcons.arrow_right, 'Right'),
+  };
+
   final List<String> keys;
+  final Color? _ink;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final c = context.or.colors;
-    final t = context.or.text;
-    return Row(mainAxisSize: MainAxisSize.min, children: [
-      for (final k in keys)
-        Container(
-          margin: const EdgeInsets.only(left: 4),
-          constraints: const BoxConstraints(minWidth: 24),
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            color: c.surfaceMuted,
-            borderRadius: BorderRadius.circular(ORRadius.sm - 1),
-            border: Border(
-              top: BorderSide(color: c.border),
-              left: BorderSide(color: c.border),
-              right: BorderSide(color: c.border),
-              bottom: BorderSide(color: c.border, width: 2),
-            ),
-          ),
-          child: Text(k, textAlign: TextAlign.center, style: t.label.copyWith(color: c.textPrimary, fontSize: 12)),
+    final ink = _ink ?? c.textPrimary;
+    final mac = _ink != null || Theme.of(context).platform == TargetPlatform.macOS;
+    final border = _ink == null ? c.border : ink.withValues(alpha: compact ? .25 : .33);
+    final text = context.or.text.label.copyWith(
+      color: ink,
+      fontSize: compact ? 11 : 12,
+      fontWeight: FontWeight.w600,
+      height: 1.1,
+      decoration: TextDecoration.none,
+    );
+    Widget cap(String key) {
+      final symbol = mac ? _symbols[key] : null;
+      final side = BorderSide(color: border, width: _ink == null ? 1 : .7);
+      return Container(
+        constraints: BoxConstraints(minWidth: compact ? 20 : 23, minHeight: compact ? 19 : 22),
+        padding: EdgeInsets.symmetric(horizontal: symbol != null ? 2 : (compact ? 4 : 6), vertical: 1),
+        decoration: BoxDecoration(
+          color: _ink == null ? c.surfaceMuted : ink.withValues(alpha: compact ? .08 : .10),
+          borderRadius: BorderRadius.circular(compact ? 4 : 5),
+          border: Border(top: side, left: side, right: side, bottom: side.copyWith(width: compact ? 1.4 : 1.6)),
         ),
-    ]);
+        child: Center(
+          widthFactor: 1,
+          heightFactor: 1,
+          child: symbol == null
+              ? Text(key, style: text, textAlign: TextAlign.center)
+              : Icon(symbol.$1, semanticLabel: symbol.$2, color: ink, size: compact ? 13 : 15),
+        ),
+      );
+    }
+
+    return Wrap(
+      spacing: _ink == null ? 4 : 3,
+      runSpacing: 3,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      alignment: WrapAlignment.center,
+      children: [for (final key in keys) cap(key)],
+    );
   }
 }
 

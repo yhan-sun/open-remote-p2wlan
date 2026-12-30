@@ -27,9 +27,60 @@ const _roles = {
   'session',
   'service',
 };
+const _prefsEvents = {
+  'prefs_corrupt',
+  'prefs_write_failed',
+  'prefs_state_error',
+};
+const _prefsOps = {
+  'dir',
+  'read',
+  'write_tmp',
+  'rename',
+  'backup',
+  'quarantine',
+  'restore_open',
+  'restore_device_id',
+  'restore_approval',
+  'save_approval',
+  'save_session',
+  'save_server',
+};
+const _prefsReasons = {
+  'empty',
+  'missing',
+  'invalid_utf8',
+  'invalid_json',
+  'invalid_root',
+  'no_dir',
+  'access_denied',
+  'sharing_violation',
+  'io',
+  'encode',
+  'unavailable',
+  'invalid_type',
+  'write_false',
+  'exception',
+  'other',
+};
+const _prefsActions = {
+  'restored_backup',
+  'quarantined',
+  'reset',
+};
+
+Map<String, Object> _safePrefsFields(Map<dynamic, dynamic> kv) => {
+  for (final k in const ['osErrorCode', 'bytes'])
+    if (kv[k] case final int v when v >= -2147483648 && v <= 4294967295) k: v,
+  if (_prefsOps.contains(kv['op'])) 'op': kv['op'] as String,
+  if (_prefsReasons.contains(kv['reason'])) 'reason': kv['reason'] as String,
+  if (_prefsActions.contains(kv['action'])) 'action': kv['action'] as String,
+};
+
 const _events = {
   ...diagnosticEvents,
   ...updateEvents,
+  ..._prefsEvents,
   'terminal-remote-set',
   'terminal-answer-created',
   'terminal-gather-done',
@@ -155,6 +206,7 @@ String? _row(String line) {
     'kv': {
       if (diagnosticEvents.contains(row['ev'])) ...safeFields(kv),
       if (updateEvents.contains(row['ev'])) ...safeUpdateFields(kv),
+      if (_prefsEvents.contains(row['ev'])) ..._safePrefsFields(kv),
       for (final k in [
         'attempt',
         'coreMs',

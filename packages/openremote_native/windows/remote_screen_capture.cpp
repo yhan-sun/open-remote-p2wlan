@@ -1351,7 +1351,6 @@ void ScreenStreamer::Run(CaptureFormat format, std::function<bool(const uint8_t*
                  static_cast<long long>(startup_ms));
     std::fflush(log);
   }
-  constexpr int kSettleFrames = 6;
   int idle = 0, still = 0;
   bool replay_on_resume = false;
   int previous_cadence = 0;
@@ -1603,6 +1602,8 @@ void ScreenStreamer::Run(CaptureFormat format, std::function<bool(const uint8_t*
     }
     const bool force_picture = replay_on_resume || keyframe_.load() || switching;
     const bool paused = video_paused_.load() && !switching;
+    const bool refine = format.hevc && !format.require_extended_display && (cadence <= 0 || cadence >= fps) &&
+                        RefineIdlePicture(idle, width, height, fps, bitrate_);
     bool cadence_due = true;
     if (read && !paused && !force_picture && cadence > 0 && cadence < fps) {
       // Spread samples over source presents. Rounding an interval to the
@@ -1615,7 +1616,7 @@ void ScreenStreamer::Run(CaptureFormat format, std::function<bool(const uint8_t*
       // Keep acquiring while the queue drains so resume encodes the latest image.
       replay_on_resume = true;
       misses = 0;
-    } else if (read && (!cadence_due || (idle > kSettleFrames && !force_picture))) {
+    } else if (read && (!cadence_due || (idle > kSettleFrames && !refine && !force_picture))) {
       misses = 0;
       ++still;
     } else if (!read) {

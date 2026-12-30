@@ -123,7 +123,7 @@ class _DeviceDetailPageState extends State<DeviceDetailPage> {
     }
 
     void launch(QuickLaunchApp app) {
-      if (elsewhere) {
+      if (elsewhere && ORRemote.viewerSupported) {
         showTakeOverDialog(context, device, then: () {
           if (context.mounted) enter(launchApp: app);
         });
@@ -370,7 +370,9 @@ class _DeviceDetailPageState extends State<DeviceDetailPage> {
                   enterLabel: s.enterDesktop,
                   enterIdentifier: enabled ? 'or-enter-${device.id}' : null,
                   onEnter: enabled
-                      ? () => elsewhere ? showTakeOverDialog(context, device, then: enter) : enter()
+                      ? () => elsewhere && ORRemote.viewerSupported
+                          ? showTakeOverDialog(context, device, then: enter)
+                          : enter()
                       : null,
                   enabled: enabled || device.isThis,
                   wallpaperSeed: device.seed,

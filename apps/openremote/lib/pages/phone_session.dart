@@ -36,6 +36,7 @@ import 'session/mobile_video.dart';
 import 'session/main_video_path.dart';
 import 'session/bitrate_dialog.dart';
 import 'session/virtual_display_editor.dart';
+import 'session/virtual_display_presets.dart';
 
 import 'remote_screen.dart';
 import 'video_settings.dart';
@@ -71,6 +72,8 @@ part 'phone_keys_editor.dart';
 part 'phone_keys_style.dart';
 
 enum _TwoFingerGesture { scroll, zoom }
+
+enum _MicResume { stopping, ready, checkingPermission }
 
 /// Tracks a two-finger tap alongside the scroll and pinch recognizer.
 class _TwoFingerTap {
@@ -159,6 +162,7 @@ class PhoneSessionModel extends ChangeNotifier {
   String toolbarVisibility = 'always';
   bool forwardHardware = true;
   Size? streamLimit;
+  int? streamFpsLimit;
   int? bitrateBps;
   // 流畅优先: every decoded frame in order (ORRemoteViewer.setSmooth); iOS and Android.
   bool smooth = true;
@@ -401,6 +405,9 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   StreamSubscription<Map<String, Object?>>? _events;
   final _phaseValue = ValueNotifier(RemotePhase.connecting);
   RemotePhase get _phase => _phaseValue.value;
+  bool get _sessionEnded =>
+      _phase == RemotePhase.failed || _phase == RemotePhase.ended;
+
   // A viewer can be replaced many times within a single page.
   bool _hasShownPicture = false;
   bool _skipEntrance = false;
@@ -413,6 +420,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     if (_hasShownPicture && value != RemotePhase.streaming) _skipEntrance = true;
     if (value != RemotePhase.switching) _releasePicture();
     _phaseValue.value = value;
+    if (_sessionEnded) _sidePanel = false;
     _syncKeepScreenAwake();
   }
 
@@ -477,6 +485,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     preferences: _preferences,
     macHost: _remoteIsMac,
     onNotice: _showError,
+    reconnectForSize: _reconnectForDisplaySize,
   );
   final _panel = ValueNotifier(_SessionPanel.controls);
   final _mobileInputs = ValueNotifier(const <String, Object?>{});
@@ -544,6 +553,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   bool _micInstalling = false;
   bool _micDownloading = false;
   Object? _micRequest;
+  _MicResume? _micResume;
   bool _inPip = false;
   bool _softwareDecode = false;
 
@@ -697,6 +707,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
             final inPip = call.arguments == true;
             if (inPip) _releaseAllInput();
             setState(() => _inPip = inPip);
+            if (!inPip) _resumeMicrophoneIfReady();
             _syncMediaPause();
             _syncMobileInputState();
             _syncKeepScreenAwake();
@@ -839,6 +850,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       _ => (null, null),
     };
     _m.streamLimit = readStreamResolution(options['streamLimit'] ?? legacyLimit);
+    _m.streamFpsLimit = readStreamFpsLimit(options['streamFpsLimit']);
     if (options['smooth'] case final bool smooth) _m.smooth = smooth;
     final bitrate = options.containsKey('bitrateMbps')
         ? options['bitrateMbps']
@@ -850,7 +862,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     _lastTouchMode = _m.touchMode;
     _lastNativeTouch = _m.nativeTouch;
     _lastDrawCursorLocally = _m.drawCursorLocally;
-    _lastVideoSettings = (_m.streamLimit, _m.bitrateBps);
+    _lastVideoSettings = (_m.streamLimit, _m.streamFpsLimit, _m.bitrateBps);
   }
 
   void _savePreferences() {
@@ -869,6 +881,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
         'avoidObstructions': _m.avoidObstructions,
         'forwardHardware': _m.forwardHardware,
         'toolbarVisibility': _m.toolbarVisibility,
+        'streamFpsLimit': ?_m.streamFpsLimit,
         if (_m.streamLimit case final limit?)
           'streamLimit': experimentalStreamSize(limit) ? savedStreamResolution(limit) : [limit.width.toInt(), limit.height.toInt()],
         'bitrateMbps': _m.bitrateBps == null ? null : _m.bitrateBps! / 1000000,
@@ -902,7 +915,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
   bool _lastNativeTouch = false;
   bool _lastDrawCursorLocally = true;
   late bool _lastViewOnly = widget.viewOnly || widget.remote?.mode == 'view';
-  (Size?, int?) _lastVideoSettings = (null, null);
+  (Size?, int?, int?) _lastVideoSettings = (null, null, null);
 
   void _onModel() {
     if (_m.landscape != _lastLandscape) _applyOrientation();
@@ -920,9 +933,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       _releaseAllInput();
       if (_m.viewOnly) {
         _keyboardFocus.unfocus();
-      }
-      if (_m.viewOnly && (_micOn || _micChanging)) {
-        unawaited(_setMicrophone(false));
+        _cancelMicrophone();
       }
       cursorVisibilityChanged = true;
     }
@@ -931,7 +942,7 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
       _releaseAllInput();
       cursorVisibilityChanged = true;
     }
-    final videoSettings = (_m.streamLimit, _m.bitrateBps);
+    final videoSettings = (_m.streamLimit, _m.streamFpsLimit, _m.bitrateBps);
     if (videoSettings != _lastVideoSettings) {
       _lastVideoSettings = videoSettings;
       _qualityRevision++;
@@ -1264,14 +1275,15 @@ class _PhoneSessionPageState extends State<PhoneSessionPage>
     _syncKeepScreenAwake();
     if (state != AppLifecycleState.resumed) {
       _releaseAllInput();
-      if (state == AppLifecycleState.paused && (_micOn || _micChanging)) {
-        unawaited(_setMicrophone(false));
-      }
+      if (state == AppLifecycleState.paused) _pauseMicrophone();
+      if (state == AppLifecycleState.detached) _cancelMicrophone();
     } else {
       if (_recovery.active || _resumeRejoin) _recovery.renew(_expireRecovery, first: _firstConnection);
       if (_resumeRejoin) {
         _resumeRejoin = false;
         unawaited(_retryViewer());
+      } else {
+        _resumeMicrophoneIfReady();
       }
       unawaited(_keyboardSettings.load());
       unawaited(_mobileInput.load());

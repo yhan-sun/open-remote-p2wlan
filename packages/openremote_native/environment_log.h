@@ -13,8 +13,32 @@
 // Closed vocabulary shared by the desktop UI and the separate capture worker.
 // Do not pass strings from drivers, display names or connection metadata.
 namespace or_log {
-enum class Change { DxgiFailed, Dxgi, Wgc, Gdi, Created, Removed, Mode, Plug,
-                    Unplug, Sleep, Wake, Low, Normal, Thermal, Wifi, Offline };
+enum class Change {
+  DxgiFailed, Dxgi, Wgc, Gdi, Created, Removed, Mode, Plug, Unplug,
+  Sleep, Wake, Low, Normal, Thermal, Wifi, Offline,
+  DisplayApplyFailed, DisplayRollbackFailed, DisplayTrimFailed, DisplayRestoreFailed, DisplayEmptyFailed,
+  SnapshotQueryFailed, SnapshotNameFailed, SnapshotCapacityFailed, SnapshotEmptyFailed,
+  SnapshotSourceFailed, SnapshotMonitorFailed, SnapshotWriteFailed,
+};
+
+inline const char* DisplayFailureStage(Change kind) {
+  switch (kind) {
+    case Change::DisplayApplyFailed: return "apply";
+    case Change::DisplayRollbackFailed: return "rollback";
+    case Change::DisplayTrimFailed: return "trim";
+    case Change::DisplayRestoreFailed: return "restore";
+    case Change::DisplayEmptyFailed: return "empty_config";
+    case Change::SnapshotQueryFailed: return "snapshot_query";
+    case Change::SnapshotNameFailed: return "snapshot_name";
+    case Change::SnapshotCapacityFailed: return "snapshot_capacity";
+    case Change::SnapshotEmptyFailed: return "snapshot_empty";
+    case Change::SnapshotSourceFailed: return "snapshot_source";
+    case Change::SnapshotMonitorFailed: return "snapshot_monitor";
+    case Change::SnapshotWriteFailed: return "snapshot_write";
+    default: return nullptr;
+  }
+}
+
 struct Observation {
   Change kind;
   int64_t value, height, rate, at;
@@ -58,8 +82,10 @@ class EnvironmentWriter {
     std::ofstream file(Rotate("native-" + pid + "-" + Timestamp(true, o.wall) + ".jsonl",
                                (4 << 20) - 512), std::ios::app);
     if (!file) return;
+    const auto* stage = DisplayFailureStage(o.kind);
     const char* ev = o.kind <= Change::Gdi ? "capture_change" :
-                     o.kind <= Change::Unplug ? "display_change" : o.kind >= Change::Wifi ? "network_change" : "power_change";
+                     (stage || o.kind <= Change::Unplug) ? "display_change" :
+                     o.kind >= Change::Wifi ? "network_change" : "power_change";
     file << "{\"ts\":\"" << Timestamp(false, o.wall) << "\",\"pid\":" << pid
          << ",\"monoMs\":" << o.at << ",\"sid\":\"-\",\"proc\":\"" << platform
          << "\",\"mod\":\"system\",\"lvl\":\"INFO\",\"ev\":\"" << ev
@@ -89,6 +115,12 @@ class EnvironmentWriter {
         file << ",\"state\":\"" << (o.kind == Change::Wifi ? "wifi" : "offline") << "\"";
         break;
       default:
+        if (stage) {
+          file << ",\"state\":\"failed\",\"displayStage\":\"" << stage << "\"";
+          if (o.value != 0) file << ",\"code\":" << o.value;
+          if (o.height >= 0) file << ",\"pathCount\":" << o.height << ",\"modeCount\":" << o.rate;
+          break;
+        }
         file << ",\"state\":\"" << (o.kind == Change::Sleep ? "sleep" : o.kind == Change::Wake ? "wake" :
             o.kind == Change::Low ? "low" : o.kind == Change::Normal ? "normal" : "thermal") << "\"";
         if (o.kind == Change::Thermal) file << ",\"level\":" << o.value;

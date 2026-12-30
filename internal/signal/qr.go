@@ -182,9 +182,10 @@ func (b *broker) claimQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner := entry.owner
+	qrDev := entry.info.Device
 	var device *LoginDevice
 	if entry.deviceID != "" {
-		device = &LoginDevice{ID: entry.deviceID, Name: entry.info.Device.Name, Platform: entry.info.Device.Platform}
+		device = &LoginDevice{ID: entry.deviceID, Name: qrDev.Name, Platform: qrDev.Platform}
 	}
 	delete(b.qrRequests, credential.Code)
 	b.qrMu.Unlock()
@@ -193,7 +194,8 @@ func (b *broker) claimQR(w http.ResponseWriter, r *http.Request) {
 		expiredQR(w)
 		return
 	}
-	session, err := b.config.Accounts.createSessionFrom(owner.User, device, owner.Version, b.clientIP(r), sessionBasic)
+	clientIP := b.clientIP(r)
+	session, boundNewDevice, err := b.config.Accounts.createSessionWithMeta(owner.User, device, owner.Version, clientIP, sessionBasic)
 	if errors.Is(err, errDevicesFull) {
 		accountError(w, http.StatusConflict, err.Error())
 		return
@@ -202,8 +204,13 @@ func (b *broker) claimQR(w http.ResponseWriter, r *http.Request) {
 		accountError(w, http.StatusServiceUnavailable, "无法创建登录，请刷新二维码")
 		return
 	}
-	b.config.Accounts.clearFailures(owner.User, b.clientIP(r))
-	b.config.Accounts.audit(AuditEvent{Type: "login", User: owner.User, IP: b.clientIP(r), Device: deviceIDOf(device), Detail: "扫码"})
+	b.config.Accounts.clearFailures(owner.User, clientIP)
+	b.config.Accounts.audit(AuditEvent{Type: "login", User: owner.User, IP: clientIP, Device: deviceIDOf(device), Detail: "扫码"})
+	alertDevice := device
+	if alertDevice == nil {
+		alertDevice = &LoginDevice{Name: qrDev.Name, Platform: qrDev.Platform}
+	}
+	b.notifyLoginAlert(owner.User, clientIP, "扫码", alertDevice, boundNewDevice, false)
 	if device != nil {
 		b.devicesChanged(owner.User)
 	}

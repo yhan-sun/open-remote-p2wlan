@@ -231,38 +231,86 @@ extension AppStateHost on AppState {
     );
   }
 
-  Future<void> _startFilesHost(int epoch) async {
+  static const _filesIdleTimeout = Duration(seconds: 20);
+
+  void _onWakeService(String mode) {
+    if (_disposed || _quitting || !_hostWanted) return;
+    if (mode == 'files') {
+      _wakeFilesHost();
+    } else if (mode == 'terminal') {
+      _wakeTerminalHost();
+    }
+  }
+
+  void _armFilesIdleTimer() {
+    _filesIdleTimer?.cancel();
+    final host = _filesHost;
+    if (host == null) return;
+    _filesIdleTimer = Timer(_filesIdleTimeout, () {
+      _filesIdleTimer = null;
+      if (!identical(_filesHost, host) || _filesBusy || _filesRequest != null) {
+        return;
+      }
+      _filesEpoch++;
+      _filesHost = null;
+      host.stop();
+    });
+  }
+
+  void _wakeFilesHost() {
+    if (_filesHost != null) {
+      if (!_filesBusy && _filesRequest == null) {
+        _armFilesIdleTimer();
+      }
+      return;
+    }
+    if (_filesStarting) return;
+    _filesRetry?.cancel();
+    final epoch = ++_filesEpoch;
+    unawaited(_startFilesHost(epoch, onDemand: true));
+  }
+
+  Future<void> _startFilesHost(int epoch, {bool onDemand = false}) async {
     final server = client.server;
     final device = client.device;
     final session = client.session;
     final platform = localPlatform();
-    if (!_hostWanted || epoch != _filesEpoch || _filesHost != null ||
+    if (!_hostWanted || epoch != _filesEpoch || _filesHost != null || _filesStarting ||
         (platform != 'macos' && platform != 'windows' && platform != 'linux') ||
         server == null || device == null || session == null) {
       return;
     }
+    _filesStarting = true;
     final FilesProcess host;
     try {
       host = await FilesProcess.start('files-host', server.toString());
     } on FileHelperUnavailable {
+      _filesStarting = false;
       return;
     } catch (_) {
-      _scheduleFilesHost(epoch);
+      _filesStarting = false;
+      if (!_serviceWakeMode) _scheduleFilesHost(epoch);
       return;
     }
-    if (!_hostWanted || epoch != _filesEpoch) {
+    _filesStarting = false;
+    if (!_hostWanted || epoch != _filesEpoch || client.session?.token != session.token) {
       host.stop();
       return;
     }
     _filesHost = host;
+    _filesBusy = false;
+    if (onDemand || _serviceWakeMode) _armFilesIdleTimer();
     StreamSubscription<Map<String, dynamic>>? events;
     void ended() {
       if (!identical(host, _filesHost)) return;
+      _filesIdleTimer?.cancel();
+      _filesIdleTimer = null;
       events?.cancel().ignore();
       host.stop();
       _filesHost = null;
+      _filesBusy = false;
       _set(() => _filesRequest = null);
-      _scheduleFilesHost(epoch);
+      if (!_serviceWakeMode) _scheduleFilesHost(epoch);
     }
 
     events = host.events.listen((event) {
@@ -271,6 +319,9 @@ extension AppStateHost on AppState {
         case 'ready':
           _filesFailures = 0;
         case 'request':
+          _filesBusy = true;
+          _filesIdleTimer?.cancel();
+          _filesIdleTimer = null;
           final assist = event['assist'] == true;
           if (HostService.files.canAccept(event, local: false, requireApproval: _requireApproval)) {
             host.send({'kind': 'approval', 'mode': 'files'});
@@ -287,6 +338,9 @@ extension AppStateHost on AppState {
             requesterUser: event['requesterUser'] as String? ?? '',
           ));
         case 'connected':
+          _filesBusy = true;
+          _filesIdleTimer?.cancel();
+          _filesIdleTimer = null;
           if (_filesRequest != null) _set(() => _filesRequest = null);
       }
     }, onError: (Object _) => ended(), onDone: ended);
@@ -495,9 +549,14 @@ extension AppStateHost on AppState {
     _takeoverGrant = null;
     if (_accountTakeover case final pending?) cancelAccountTakeover(pending.id);
     _stopTerminal();
+    _serviceWakeMode = false;
     _filesEpoch++;
     _filesRetry?.cancel();
+    _filesIdleTimer?.cancel();
+    _filesIdleTimer = null;
     _filesFailures = 0;
+    _filesStarting = false;
+    _filesBusy = false;
     _filesHost?.stop();
     _filesHost = null;
     _filesRequest = null;

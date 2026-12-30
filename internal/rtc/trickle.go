@@ -33,6 +33,16 @@ func usableInterface(name string) bool {
 	if ignoredInterfaceName(name) {
 		return false
 	}
+	if hasPlatformInterfaceSource() {
+		if ifaces, err := SystemInterfaces(); err == nil {
+			for _, ifc := range ifaces {
+				if ifc.Name == name {
+					return ifc.Flags&net.FlagUp != 0 && (runtime.GOOS == "android" || ifc.Flags&net.FlagPointToPoint == 0)
+				}
+			}
+		}
+		return runtime.GOOS == "android"
+	}
 	iface, err := net.InterfaceByName(name)
 	// Android's network provider may not expose net.Interface.
 	if err != nil {
@@ -42,14 +52,77 @@ func usableInterface(name string) bool {
 }
 func usableIP(ip net.IP) bool { return ip.IsLoopback() || ip.IsGlobalUnicast() }
 
+func isIPv6ULA(ip net.IP) bool {
+	return ip != nil && ip.To4() == nil && ip.IsPrivate()
+}
+
+// RFC 6724 Section 2.1 ranks IPv4 (precedence 35) above IPv6 ULA fc00::/7
+// (precedence 3), while Pion ICE assigns equal LocalPreference to all UDP host
+// candidates. When a routed interface already has usable IPv4, omit redundant
+// local-only ULA addresses while keeping global IPv6 (2000::/3) and IPv6-only
+// ULA fallback intact.
+func usableIPForHost(ip net.IP, hasIPv4 bool) bool {
+	if !usableIP(ip) {
+		return false
+	}
+	return !(hasIPv4 && isIPv6ULA(ip))
+}
+
+// Use the same interface source as ICE, even on Android without netlink.
+// A different NIC with IPv4 cannot substitute for a ULA-only LAN. Unknown
+// and newly appearing addresses retain the normal candidate policy.
+func hostIPFilter(allow func(string) bool) func(net.IP) bool {
+	ifaces, err := SystemInterfaces()
+	if err != nil {
+		return usableIP
+	}
+	dual := make(map[string]bool)
+	for _, iface := range ifaces {
+		if iface == nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if !allow(iface.Name) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		var ulas []string
+		var hasIPv4 bool
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip.To4() != nil && ip.IsGlobalUnicast() {
+				hasIPv4 = true
+			} else if isIPv6ULA(ip) {
+				ulas = append(ulas, ip.String())
+			}
+		}
+		for _, addr := range ulas {
+			// Keep a shared address if any allowed interface depends on it.
+			if previous, known := dual[addr]; !known || previous {
+				dual[addr] = hasIPv4
+			}
+		}
+	}
+	return func(ip net.IP) bool { return usableIPForHost(ip, dual[ip.String()]) }
+}
+
 // LimitPaths applies the remote-desktop interface and IP filters and the
 // short STUN gather timeout to side channels (terminal, file transfer) that
 // wait for complete gathering before answering.
 func LimitPaths(se *webrtc.SettingEngine) { filterPaths(se) }
 
 func filterPaths(se *webrtc.SettingEngine) {
-	se.SetInterfaceFilter(routedInterfaces())
-	se.SetIPFilter(usableIP)
+	allowIface := routedInterfaces()
+	se.SetInterfaceFilter(allowIface)
+	se.SetIPFilter(hostIPFilter(allowIface))
 	se.SetSTUNGatherTimeout(900 * time.Millisecond)
 }
 

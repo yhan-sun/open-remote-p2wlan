@@ -6,6 +6,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openremote_app/strings.dart';
 import 'package:openremote_app/pages/session/reconnect.dart';
+import 'package:openremote_app/pages/session/remote_models.dart';
 import 'package:openremote_app/pages/session/remote_stats_tracker.dart';
 
 void main() {
@@ -38,9 +39,20 @@ void main() {
   });
 
   test('a server without relay is named and only retried while reconnecting', () {
-    expect(connectionMessage('服务器未配置可用的 TURN 中转'), '服务器没有开启中转，请关闭“优先使用中转线路”后重试');
+    expect(connectionMessage('服务器未配置可用的 TURN 中转'), '服务器没有开启中转，请关闭“仅使用中转线路”后重试');
     const direct = '无法建立直连，且服务器没有开启中转。请换个网络，或让两台设备连到同一个局域网后重试';
     expect(connectionMessage(direct), direct);
+    for (final relayErr in const [
+      '服务器未配置可用的 TURN 中转',
+      '服务器已禁用中继',
+      '当前账号不允许使用中继',
+      '信令服务器不支持指定安全中转',
+      '没有找到可用的直连或中继路径',
+    ]) {
+      expect(canRetryAutomaticRoute(relayErr), isTrue, reason: relayErr);
+    }
+    expect(canRetryAutomaticRoute('对方尚未开启同账号控制'), isFalse);
+    expect(canRetryAutomaticRoute(null), isFalse);
     final window = ReconnectWindow();
     const event = {'errorCode': 'relay_disabled', 'error': direct};
     expect(window.retry(event), isFalse);
@@ -130,5 +142,29 @@ void main() {
       isRetryableBusyEvent({'error': '上一项调整尚未完成'}),
       isTrue,
     );
+  });
+
+  test('RemoteTarget.withRelayOnly toggles relayOnly while preserving fields', () {
+    const target = RemoteTarget(
+      server: 'https://relay.example.com',
+      token: 'tok',
+      source: 'src',
+      target: 'dst',
+      mode: 'control',
+      relayOnly: true,
+      platform: 'windows',
+      unlockOwner: 'user@example.com',
+    );
+    expect(target.toArguments()['relayOnly'], isTrue);
+    final auto = target.withRelayOnly(false);
+    expect(auto.relayOnly, isFalse);
+    expect(auto.toArguments().containsKey('relayOnly'), isFalse);
+    expect(auto.server, target.server);
+    expect(auto.token, target.token);
+    expect(auto.source, target.source);
+    expect(auto.target, target.target);
+    expect(auto.mode, target.mode);
+    expect(auto.platform, target.platform);
+    expect(auto.unlockOwner, target.unlockOwner);
   });
 }

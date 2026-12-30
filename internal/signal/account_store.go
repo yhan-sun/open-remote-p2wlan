@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -99,11 +100,38 @@ type credentialRecord struct {
 
 	FailedAttempts int   `json:"failedAttempts,omitempty"`
 	LockedUntil    int64 `json:"lockedUntil,omitempty"`
+	LockStrikes    int   `json:"lockStrikes,omitempty"`
+	LastFailureAt  int64 `json:"lastFailureAt,omitempty"`
 }
 
 // DefaultMaxAccounts is how many accounts the server registers unless
 // AccountStore.SetMaxAccounts says otherwise.
 const DefaultMaxAccounts = 1024
+
+// authCacheTTL bounds how long in-memory auth/session state is reused without
+// re-checking disk. All in-process writes invalidate immediately; the TTL
+// catches rare out-of-band file edits and bounds stale entries.
+const (
+	authCacheTTL               = 60 * time.Second
+	sessionCacheSweepThreshold = 8192
+)
+
+type cachedUserAuth struct {
+	exists         bool
+	sessionVersion string
+	disabled       bool
+	invited        bool
+	deleting       bool
+	hasTOTP        bool
+	checkedAt      time.Time
+}
+
+type cachedSession struct {
+	user      string
+	device    string
+	expires   int64
+	checkedAt time.Time
+}
 
 type AccountStore struct {
 	directory   string
@@ -120,8 +148,27 @@ type AccountStore struct {
 
 	registrationEnabled bool        // protected by mu, including the final registration write
 	relayPolicy         RelayPolicy // protected by mu
+	accountCount        int         // protected by mu
+	accountCountAt      time.Time   // protected by mu
 	wallpaperMu         sync.RWMutex
 	wallpaperUploads    bool
+
+	// Leaf lock for hot-path alive()/authenticate() caches. Never acquire s.mu
+	// or perform disk I/O while holding authCacheMu.
+	authCacheMu  sync.RWMutex
+	authGen      atomic.Uint64
+	sessionGen   atomic.Uint64
+	userAuth     map[string]cachedUserAuth
+	sessionCache map[string]cachedSession
+
+	// Leaf lock for per-user session file index. Never acquire s.mu while
+	// holding sessionIndexMu.
+	sessionIndexMu    sync.Mutex
+	sessionIndexReady bool
+	sweeping          bool
+	sweepDeleted      map[string]struct{}
+	sessionsByUser    map[string]map[string]string
+	sessionOwner      map[string]string
 }
 
 // SetMaxAccounts changes how many accounts may register. Call it before
@@ -264,7 +311,34 @@ func (s *AccountStore) discardInvitation(user, version string) error {
 	if err != nil || !record.Invited || record.Deleting || record.SessionVersion != version {
 		return err
 	}
-	return os.Remove(s.userFile(user))
+	if err := os.Remove(s.userFile(user)); err != nil {
+		return err
+	}
+	if !s.accountCountAt.IsZero() && s.accountCount > 0 {
+		s.accountCount--
+	}
+	s.evictUserAuth(user)
+	return nil
+}
+
+func (s *AccountStore) countAccountsLocked() (int, error) {
+	if !s.accountCountAt.IsZero() && time.Since(s.accountCountAt) < authCacheTTL {
+		return s.accountCount, nil
+	}
+	entries, err := os.ReadDir(filepath.Join(s.directory, "users"))
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && strings.HasSuffix(name, ".json") && !strings.HasPrefix(name, ".") {
+			n++
+		}
+	}
+	s.accountCount = n
+	s.accountCountAt = time.Now()
+	return n, nil
 }
 
 func (s *AccountStore) insertAccountLocked(record credentialRecord) error {
@@ -274,14 +348,19 @@ func (s *AccountStore) insertAccountLocked(record credentialRecord) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	entries, err := os.ReadDir(filepath.Dir(file))
+	count, err := s.countAccountsLocked()
 	if err != nil {
 		return err
 	}
-	if countRecords(entries) >= s.maxAccounts {
+	if count >= s.maxAccounts {
 		return errAccountsFull
 	}
-	return atomicJSON(file, record)
+	if err := atomicJSON(file, record); err != nil {
+		return err
+	}
+	s.accountCount++
+	s.cacheUserAuth(record.Email, record)
+	return nil
 }
 
 // Only an invitation code may activate an administrator's reservation.
@@ -331,16 +410,31 @@ func (s *AccountStore) resetPassword(user, password string) error {
 		return err
 	}
 	// Store the password and the session version together in one atomic write,
-	// keeping everything else (two-factor, lockout, disabled) as it was.
-	// Older records and sessions both use the empty version until the first reset.
+	// keeping two-factor and disabled state as they were. A mailbox-verified
+	// password reset also clears login lockouts so an owner locked out by a
+	// brute-force flood can recover immediately.
 	return s.updateRecord(user, func(record *credentialRecord) error {
 		if record.Invited {
 			return errBadCredentials
 		}
 		record.Email, record.Salt, record.Hash = user, fresh.Salt, fresh.Hash
 		record.SessionVersion = hex.EncodeToString(fresh.Salt)
+		record.FailedAttempts, record.LockedUntil, record.LockStrikes, record.LastFailureAt = 0, 0, 0, 0
 		return nil
 	})
+}
+
+func (s *AccountStore) accountActive(user string) bool {
+	auth := s.userAuthState(user)
+	return auth.exists && !auth.invited && !auth.deleting
+}
+
+func (s *AccountStore) checkLocked(user string, now time.Time) error {
+	record, err := s.readRecord(user)
+	if err != nil || record.Invited || record.Deleting {
+		return nil
+	}
+	return lockState(record, now)
 }
 
 func passwordHash(password string, salt []byte) []byte {
@@ -378,29 +472,39 @@ func (s *AccountStore) login(input Credentials, ip string) (LoginResult, error) 
 		}
 		return LoginResult{}, errBadCredentials
 	}
-	if record.Disabled {
+	// Re-check current state after Argon2id so a concurrent lockout, disable,
+	// password reset, or 2FA activation cannot be bypassed in flight.
+	latest, err := s.readRecord(user)
+	if err != nil || latest.Invited || latest.Deleting || latest.SessionVersion != record.SessionVersion {
+		return LoginResult{}, errBadCredentials
+	}
+	if locked := lockState(latest, time.Now()); locked != nil {
+		s.audit(AuditEvent{Type: "login_failed", User: user, IP: ip, Detail: "locked"})
+		return LoginResult{}, locked
+	}
+	if latest.Disabled {
 		s.audit(AuditEvent{Type: "login_failed", User: user, IP: ip, Detail: "disabled"})
 		return LoginResult{}, errAccountDisabled
 	}
-	if record.TOTPSecret != "" {
+	if latest.TOTPSecret != "" {
 		device := input.Device
 		if device != nil {
 			copied := *device
 			device = &copied
 		}
-		ticket, expires, err := s.newTicket(user, device, record.SessionVersion)
+		ticket, expires, err := s.newTicket(user, device, latest.SessionVersion)
 		if err != nil {
 			return LoginResult{}, err
 		}
 		return LoginResult{Ticket: ticket, TicketExpires: expires}, nil
 	}
-	session, err := s.createSessionFrom(user, input.Device, record.SessionVersion, ip, sessionPassword)
+	session, boundNewDevice, err := s.createSessionWithMeta(user, input.Device, latest.SessionVersion, ip, sessionPassword)
 	if err != nil {
 		return LoginResult{}, err
 	}
 	s.clearFailures(user, ip)
 	s.audit(AuditEvent{Type: "login", User: user, IP: ip, Device: deviceIDOf(input.Device), Detail: "密码"})
-	return LoginResult{Session: &session}, nil
+	return LoginResult{Session: &session, BoundNewDevice: boundNewDevice}, nil
 }
 
 func (s *AccountStore) createSession(user string, device *LoginDevice, version string) (AccountSession, error) {
@@ -408,28 +512,35 @@ func (s *AccountStore) createSession(user string, device *LoginDevice, version s
 }
 
 func (s *AccountStore) createSessionFrom(user string, device *LoginDevice, version, ip string, auth sessionAuth) (AccountSession, error) {
+	session, _, err := s.createSessionWithMeta(user, device, version, ip, auth)
+	return session, err
+}
+
+func (s *AccountStore) createSessionWithMeta(user string, device *LoginDevice, version, ip string, auth sessionAuth) (AccountSession, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.sessionVersionMatches(user, version) {
-		return AccountSession{}, errors.New("登录已失效，请重新登录")
+		return AccountSession{}, false, errors.New("登录已失效，请重新登录")
 	}
 	// A browser is not a device of the account: it cannot be controlled, so
 	// it gets a plain session and stays out of the device list.
 	if device != nil && device.Platform == "web" {
 		device = nil
 	}
+	boundNewDevice := false
 	if device != nil {
 		added, err := s.bindDeviceLocked(user, *device)
 		if err != nil {
-			return AccountSession{}, err
+			return AccountSession{}, false, err
 		}
 		if added {
+			boundNewDevice = true
 			s.audit(AuditEvent{Type: "device_bind", IP: ip, User: user, Device: device.ID, Detail: device.Name + " · " + device.Platform})
 		}
 	}
 	token, err := randomHex(32)
 	if err != nil {
-		return AccountSession{}, err
+		return AccountSession{}, false, err
 	}
 	id := identity{Verified2FA: auth == sessionTwoFactor, PasswordLogin: auth == sessionPassword,
 		User: user, Expires: time.Now().Add(accountLifetime).Unix(), Version: version, key: tokenKey(token)}
@@ -440,9 +551,11 @@ func (s *AccountStore) createSessionFrom(user string, device *LoginDevice, versi
 		}
 	}
 	if err = atomicJSON(filepath.Join(s.directory, "sessions", id.key+".json"), id); err != nil {
-		return AccountSession{}, errors.New("无法创建登录会话")
+		return AccountSession{}, false, errors.New("无法创建登录会话")
 	}
-	return AccountSession{User: user, Token: token, Expires: id.Expires}, nil
+	s.trackSession(user, id.key, id.Device)
+	s.cacheSession(id)
+	return AccountSession{User: user, Token: token, Expires: id.Expires}, boundNewDevice, nil
 }
 
 func randomHex(size int) (string, error) {
@@ -466,42 +579,259 @@ func (s *AccountStore) authenticate(header string) (identity, bool) {
 		return identity{}, false
 	}
 	key := tokenKey(secret)
+	gen := s.sessionGen.Load()
+	sessionPath := filepath.Join(s.directory, "sessions", key+".json")
 	var id identity
-	if readJSON(filepath.Join(s.directory, "sessions", key+".json"), &id) != nil || id.Expires <= time.Now().Unix() || !validEmail(id.User) {
+	if readJSON(sessionPath, &id) != nil {
+		s.evictSessionIfPresent(key)
+		s.untrackSession(key)
 		return identity{}, false
 	}
-	record, valid := s.sessionRecord(id.User, id.Version)
-	if !valid {
+	if id.Expires <= time.Now().Unix() || !validEmail(id.User) {
+		_ = os.Remove(sessionPath)
+		s.evictSessionIfPresent(key)
+		s.untrackSession(key)
 		return identity{}, false
 	}
-	id.twoFactorEnabled = record.TOTPSecret != ""
+	auth := s.userAuthState(id.User)
+	if !auth.validFor(id.Version) {
+		return identity{}, false
+	}
+	id.twoFactorEnabled = auth.hasTOTP
 	if id.Device != "" {
 		if _, err := os.Stat(filepath.Join(s.deviceFolder(id.User), id.Device+".json")); err != nil {
+			s.evictSessionIfPresent(key)
 			return identity{}, false
 		}
 	}
 	id.key = key
+	s.trackSession(id.User, key, id.Device)
+	s.cacheSessionIfGen(id, gen)
 	return id, true
 }
 
 func (s *AccountStore) alive(id identity) bool {
-	if id.Expires <= time.Now().Unix() {
+	if !s.sessionAlive(id) {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(s.directory, "sessions", id.key+".json"))
-	return err == nil && s.sessionVersionMatches(id.User, id.Version)
+	return s.sessionVersionMatches(id.User, id.Version)
+}
+
+func (a cachedUserAuth) validFor(version string) bool {
+	return a.exists && a.sessionVersion == version && !a.disabled && !a.invited && !a.deleting
 }
 
 // sessionVersionMatches is false for sessions from before the last
 // sign-out-everywhere, and for disabled or unactivated invited accounts.
 func (s *AccountStore) sessionVersionMatches(user, version string) bool {
-	_, valid := s.sessionRecord(user, version)
-	return valid
+	return s.userAuthState(user).validFor(version)
 }
 
-func (s *AccountStore) sessionRecord(user, version string) (credentialRecord, bool) {
-	record, err := s.readRecord(user)
-	return record, err == nil && record.SessionVersion == version && !record.Disabled && !record.Invited
+func (s *AccountStore) userAuthState(user string) cachedUserAuth {
+	key := canonicalUser(user)
+	now := time.Now()
+	s.authCacheMu.RLock()
+	if entry, ok := s.userAuth[key]; ok && now.Sub(entry.checkedAt) < authCacheTTL {
+		s.authCacheMu.RUnlock()
+		return entry
+	}
+	s.authCacheMu.RUnlock()
+
+	gen := s.authGen.Load()
+	record, err := s.readRecord(key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.evictUserAuthIfPresent(key)
+		}
+		return cachedUserAuth{}
+	}
+	entry := cachedUserAuth{
+		exists:         true,
+		sessionVersion: record.SessionVersion,
+		disabled:       record.Disabled,
+		invited:        record.Invited,
+		deleting:       record.Deleting,
+		hasTOTP:        record.TOTPSecret != "",
+		checkedAt:      now,
+	}
+	s.authCacheMu.Lock()
+	if s.authGen.Load() == gen {
+		if s.userAuth == nil {
+			s.userAuth = make(map[string]cachedUserAuth)
+		}
+		s.userAuth[key] = entry
+	}
+	s.authCacheMu.Unlock()
+	return entry
+}
+
+func (s *AccountStore) cacheUserAuth(user string, record credentialRecord) {
+	key := canonicalUser(user)
+	entry := cachedUserAuth{
+		exists:         true,
+		sessionVersion: record.SessionVersion,
+		disabled:       record.Disabled,
+		invited:        record.Invited,
+		deleting:       record.Deleting,
+		hasTOTP:        record.TOTPSecret != "",
+		checkedAt:      time.Now(),
+	}
+	s.authCacheMu.Lock()
+	s.authGen.Add(1)
+	prev, hadPrev := s.userAuth[key]
+	if s.userAuth == nil {
+		s.userAuth = make(map[string]cachedUserAuth)
+	}
+	s.userAuth[key] = entry
+	if record.Disabled || record.Invited || record.Deleting || (hadPrev && prev.sessionVersion != record.SessionVersion) {
+		s.evictOwnedSessionsLocked(key, "")
+	}
+	s.authCacheMu.Unlock()
+}
+
+func (s *AccountStore) evictUserAuth(user string) {
+	key := canonicalUser(user)
+	s.authCacheMu.Lock()
+	s.authGen.Add(1)
+	delete(s.userAuth, key)
+	s.evictOwnedSessionsLocked(key, "")
+	s.authCacheMu.Unlock()
+}
+
+func (s *AccountStore) evictUserAuthIfPresent(user string) {
+	key := canonicalUser(user)
+	s.authCacheMu.RLock()
+	_, ok := s.userAuth[key]
+	s.authCacheMu.RUnlock()
+	if !ok {
+		return
+	}
+	s.evictUserAuth(key)
+}
+
+func (s *AccountStore) sessionAlive(id identity) bool {
+	if id.key == "" {
+		return false
+	}
+	now := time.Now()
+	if id.Expires <= now.Unix() {
+		s.evictSessionIfPresent(id.key)
+		return false
+	}
+	user := canonicalUser(id.User)
+	s.authCacheMu.RLock()
+	if entry, ok := s.sessionCache[id.key]; ok && now.Sub(entry.checkedAt) < authCacheTTL {
+		s.authCacheMu.RUnlock()
+		return entry.user == user && entry.expires > now.Unix()
+	}
+	s.authCacheMu.RUnlock()
+
+	gen := s.sessionGen.Load()
+	if _, err := os.Stat(filepath.Join(s.directory, "sessions", id.key+".json")); err != nil {
+		s.evictSessionIfPresent(id.key)
+		return false
+	}
+	s.cacheSessionIfGen(id, gen)
+	return true
+}
+
+func (s *AccountStore) sweepSessionCacheLocked(now time.Time) {
+	if len(s.sessionCache) < sessionCacheSweepThreshold {
+		return
+	}
+	nowUnix := now.Unix()
+	for k, entry := range s.sessionCache {
+		if entry.expires <= nowUnix || now.Sub(entry.checkedAt) >= authCacheTTL {
+			delete(s.sessionCache, k)
+		}
+	}
+}
+
+func (s *AccountStore) cacheSession(id identity) {
+	if id.key == "" {
+		return
+	}
+	now := time.Now()
+	entry := cachedSession{
+		user:      canonicalUser(id.User),
+		device:    id.Device,
+		expires:   id.Expires,
+		checkedAt: now,
+	}
+	s.authCacheMu.Lock()
+	if s.sessionCache == nil {
+		s.sessionCache = make(map[string]cachedSession)
+	} else {
+		s.sweepSessionCacheLocked(now)
+	}
+	s.sessionCache[id.key] = entry
+	s.authCacheMu.Unlock()
+}
+
+func (s *AccountStore) cacheSessionIfGen(id identity, gen uint64) {
+	if id.key == "" {
+		return
+	}
+	now := time.Now()
+	entry := cachedSession{
+		user:      canonicalUser(id.User),
+		device:    id.Device,
+		expires:   id.Expires,
+		checkedAt: now,
+	}
+	s.authCacheMu.Lock()
+	if s.sessionGen.Load() == gen {
+		if s.sessionCache == nil {
+			s.sessionCache = make(map[string]cachedSession)
+		} else {
+			s.sweepSessionCacheLocked(now)
+		}
+		s.sessionCache[id.key] = entry
+	}
+	s.authCacheMu.Unlock()
+}
+
+func (s *AccountStore) evictSession(key string) {
+	s.authCacheMu.Lock()
+	s.sessionGen.Add(1)
+	delete(s.sessionCache, key)
+	s.authCacheMu.Unlock()
+}
+
+func (s *AccountStore) evictSessionIfPresent(key string) {
+	s.authCacheMu.RLock()
+	_, ok := s.sessionCache[key]
+	s.authCacheMu.RUnlock()
+	if !ok {
+		return
+	}
+	s.evictSession(key)
+}
+
+func (s *AccountStore) evictOwnedSessions(user, device string) {
+	key := canonicalUser(user)
+	s.authCacheMu.Lock()
+	s.evictOwnedSessionsLocked(key, device)
+	s.authCacheMu.Unlock()
+}
+
+func (s *AccountStore) evictOwnedSessionsLocked(user, device string) {
+	s.sessionGen.Add(1)
+	for k, entry := range s.sessionCache {
+		if entry.user == user && (device == "" || entry.device == device) {
+			delete(s.sessionCache, k)
+		}
+	}
+}
+
+func (s *AccountStore) removeSession(key string) error {
+	err := os.Remove(filepath.Join(s.directory, "sessions", key+".json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	s.untrackSession(key)
+	s.evictSession(key)
+	return nil
 }
 
 func (s *AccountStore) saveDevice(user string, device Device, reportsMetadata bool) (Device, error) {
@@ -651,15 +981,16 @@ func (s *AccountStore) renameDevice(user, id, name string) error {
 
 func (s *AccountStore) removeDevice(user, id string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	path := filepath.Join(s.deviceFolder(user), id+".json")
 	var stored Device
 	_ = readJSON(path, &stored)
 	err := os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
+		s.mu.Unlock()
 		return errDeviceNotFound
 	}
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	if stored.AssistID != "" {
@@ -670,10 +1001,14 @@ func (s *AccountStore) removeDevice(user, id string) error {
 	_ = os.Remove(s.quickLaunchPath(user, id))
 	_ = os.RemoveAll(s.quickLaunchIconsDir(user, id))
 	if err := os.Remove(s.wallpaperPath(user, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.mu.Unlock()
 		return err
 	}
-	// Sessions signed in on the device end with it.
-	return s.removeOwnedRecords("sessions", user, id)
+	s.evictOwnedSessions(user, id)
+	s.mu.Unlock()
+	// Sessions signed in on the device end with it. Remove session files
+	// outside s.mu so deleting a device never blocks unrelated accounts.
+	return s.removeUserSessions(user, id)
 }
 
 // Session and assistance index files are shared between accounts. Inspect
@@ -685,7 +1020,7 @@ func (s *AccountStore) removeOwnedRecords(directory, user, device string) error 
 		return err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		var owner struct{ User, Device string }
@@ -694,7 +1029,15 @@ func (s *AccountStore) removeOwnedRecords(directory, user, device string) error 
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
+			if directory == "sessions" {
+				key := strings.TrimSuffix(entry.Name(), ".json")
+				s.untrackSession(key)
+				s.evictSession(key)
+			}
 		}
+	}
+	if directory == "sessions" {
+		s.evictOwnedSessions(user, device)
 	}
 	return nil
 }
@@ -702,10 +1045,11 @@ func (s *AccountStore) removeOwnedRecords(directory, user, device string) error 
 // Keep the disabled record until the last step: a disk error or restart
 // must not let a replacement account inherit a partly removed device tree.
 func (s *AccountStore) purgeAccount(user string) error {
-	for _, dir := range []string{"sessions", "assist"} {
-		if err := s.removeOwnedRecords(dir, user, ""); err != nil {
-			return err
-		}
+	if err := s.removeUserSessions(user, ""); err != nil {
+		return err
+	}
+	if err := s.removeUserAssistIndexes(user); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -721,7 +1065,14 @@ func (s *AccountStore) purgeAccount(user string) error {
 	if err := s.removeRelayPolicyUserLocked(user); err != nil {
 		return err
 	}
-	return os.Remove(s.userFile(user))
+	if err := os.Remove(s.userFile(user)); err != nil {
+		return err
+	}
+	if !s.accountCountAt.IsZero() && s.accountCount > 0 {
+		s.accountCount--
+	}
+	s.evictUserAuth(user)
+	return nil
 }
 
 func validDevice(device Device) bool {

@@ -34,6 +34,41 @@ void main() {
     AppState.demoMode = true;
   });
 
+  testWidgets('narrow profile keeps the server label readable and edits the full URL', (tester) async {
+    tester.view.physicalSize = const Size(300, 660);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const OpenRemoteApp());
+    await tester.pumpAndSettle();
+    final state = AppScope.of(tester.element(find.byType(Scaffold).first));
+    const full = 'https://remote.healwrap.example.com:8443';
+    const display = 'remote.healwrap.example.com:8443';
+    await state.setServer(full, save: false);
+    await tester.tap(find.text('我的'));
+    await tester.pumpAndSettle();
+    final title = find.text('服务器');
+    final value = find.text(display);
+    expect(value, findsOneWidget);
+    expect(tester.getSize(title).height, tester.getSize(find.text('设置')).height);
+    expect(tester.getRect(value).left - tester.getRect(title).right, closeTo(ORSpace.md, 0.1));
+    expect(tester.widget<Text>(value).textAlign, TextAlign.end);
+    expect(tester.widget<Text>(value).semanticsLabel, full);
+    expect(tester.widget<Text>(value).maxLines, 1);
+    expect(tester.widget<Text>(value).overflow, TextOverflow.ellipsis);
+    expect(state.server, full);
+    expect(state.client.server.toString(), full);
+    await tester.tap(title);
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(find.byType(EditableText)).controller.text, full);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    const local = 'http://192.168.1.10:8080';
+    await state.setServer(local, save: false);
+    await tester.pumpAndSettle();
+    expect(find.text(local), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('phone settings cover the account tab and update appearance', (
     tester,
   ) async {
@@ -56,9 +91,13 @@ void main() {
     expect(state.appearance.accent, ORAccent.purple);
     expect(find.text('紫色'), findsOneWidget);
 
-    final preferRelay = find.widgetWithText(SwitchListTile, '优先使用中转线路');
+    final preferRelay = find.widgetWithText(SwitchListTile, '仅使用中转线路');
+    expect(
+      find.textContaining('仅通过服务器中继连接'),
+      findsOneWidget,
+    );
     expect(tester.widget<SwitchListTile>(preferRelay).value, false);
-    await tester.tap(find.text('优先使用中转线路'));
+    await tester.tap(find.text('仅使用中转线路'));
     await tester.pumpAndSettle();
     expect(tester.widget<SwitchListTile>(preferRelay).value, true);
     expect(state.preferRelay, true);
@@ -221,7 +260,14 @@ void main() {
     expect(find.byType(SwitchListTile), findsNothing);
     expect(createdTypes, contains('openremote_native/switch'));
     expect(disposedSwitchIds, isEmpty);
-    final preferRelayRow = find.widgetWithText(ORListRow, '优先使用中转线路');
+    final preferRelayRow = find.widgetWithText(ORListRow, '仅使用中转线路');
+    expect(
+      find.descendant(
+        of: preferRelayRow,
+        matching: find.textContaining('仅通过服务器中继连接'),
+      ),
+      findsOneWidget,
+    );
     final preferRelayView = find.descendant(
       of: preferRelayRow,
       matching: find.byType(UiKitView),
@@ -240,7 +286,7 @@ void main() {
     expect(createdSwitchIds, contains(switchId));
     expect(state.preferRelay, isFalse);
 
-    await tester.tap(find.text('优先使用中转线路'));
+    await tester.tap(find.text('仅使用中转线路'));
     await tester.pumpAndSettle();
     expect(state.preferRelay, isTrue);
 

@@ -6,6 +6,7 @@
 package signal
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -575,13 +576,12 @@ func (b *broker) updateDeviceAssist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.FixedPassword != nil && *req.FixedPassword != "" {
-		select {
-		case b.passwordChecks <- struct{}{}:
-			defer func() { <-b.passwordChecks }()
-		default:
+		releaseSlot, ok := b.acquirePasswordCheck()
+		if !ok {
 			accountError(w, 429, "服务正忙，请稍后再试")
 			return
 		}
+		defer releaseSlot()
 	}
 	settings, err := b.config.Accounts.updateAssistSettings(id.User, deviceID, req, time.Now())
 	if errors.Is(err, errDeviceNotFound) {
@@ -719,7 +719,7 @@ func (b *broker) clearAssistFailure(key string) {
 	b.mu.Unlock()
 }
 
-func (b *broker) selectAssistDevice(id identity, msg Message, request joinRequest) error {
+func (b *broker) selectAssistDevice(ctx context.Context, id identity, msg Message, request joinRequest) error {
 	assistID := normalizeAssistID(msg.AssistTarget)
 	if !assistIDRule.MatchString(assistID) {
 		return errors.New("伙伴设备 ID 无效")
@@ -737,17 +737,25 @@ func (b *broker) selectAssistDevice(id identity, msg Message, request joinReques
 		return errors.New("不能远程协助当前本机设备")
 	}
 
-	hostKey := idx.User + "/" + idx.DeviceID + hostKeySuffix
+	baseKey := idx.User + "/" + idx.DeviceID
+	hostKey := baseKey + hostKeySuffix
 	if request.mode == ModeFiles {
-		hostKey = idx.User + "/" + idx.DeviceID + filesKeySuffix
+		hostKey = baseKey + filesKeySuffix
 	}
 	b.mu.Lock()
 	entry := b.devices[hostKey]
-	if entry == nil || !b.config.Accounts.alive(entry.owner) || entry.controllerOnly || !entry.device.Accepts {
+	var wakePresence *liveDevice
+	if request.mode == ModeFiles {
+		if p := b.devices[baseKey]; p != nil && p.wakeFiles && p.wakeServices != nil && b.config.Accounts.alive(p.owner) {
+			wakePresence = p
+		}
+	}
+	entryReady := entry != nil && b.config.Accounts.alive(entry.owner) && !entry.controllerOnly && entry.device.Accepts
+	if !entryReady && wakePresence == nil {
 		b.mu.Unlock()
 		return errors.New("设备不在线或暂不可连接")
 	}
-	if entry.busy || request.mode != ModeFiles && (b.lanBusyLocked(idx.User+"/"+idx.DeviceID) || b.devices[idx.User+"/"+idx.DeviceID+displayKeySuffix] != nil || b.takeoverBlockedLocked(idx.User+"/"+idx.DeviceID, identity{})) {
+	if (entryReady && entry.busy) || request.mode != ModeFiles && (b.lanBusyLocked(baseKey) || b.devices[baseKey+displayKeySuffix] != nil || b.takeoverBlockedLocked(baseKey, identity{})) {
 		b.mu.Unlock()
 		return errAccountHostBusy
 	}
@@ -765,12 +773,11 @@ func (b *broker) selectAssistDevice(id identity, msg Message, request joinReques
 	}
 
 	if code != "" {
-		select {
-		case b.passwordChecks <- struct{}{}:
-			defer func() { <-b.passwordChecks }()
-		default:
+		releaseSlot, ok := b.acquirePasswordCheck()
+		if !ok {
 			return errors.New("服务正忙，请稍后再试")
 		}
+		defer releaseSlot()
 	}
 	device := idx.User + "/" + idx.DeviceID
 	verified, err := b.config.Accounts.verifyAssistAccess(idx.User, idx.DeviceID, code, now, b.assistFixedLocked(device, now))
@@ -791,11 +798,31 @@ func (b *broker) selectAssistDevice(id identity, msg Message, request joinReques
 	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	// Verification can take time. Never carry credentials from a previous
 	// host registration into the next one after a session rotates the code.
-	if b.devices[hostKey] != entry || !b.config.Accounts.alive(entry.owner) || !entry.device.Accepts {
-		return errors.New("设备不在线或暂不可连接")
+	if request.mode == ModeFiles && wakePresence != nil {
+		current := b.devices[hostKey]
+		if current == nil || !b.config.Accounts.alive(current.owner) || current.controllerOnly || !current.device.Accepts {
+			b.mu.Unlock()
+			woken, wakeErr := b.wakeAndAwaitFilesHost(ctx, idx.User, idx.DeviceID, wakePresence, request.viewer)
+			if wakeErr != nil {
+				return wakeErr
+			}
+			b.mu.Lock()
+			entry = woken
+		} else {
+			entry = current
+		}
+		defer b.mu.Unlock()
+		if b.devices[baseKey] != wakePresence || b.devices[hostKey] != entry ||
+			!b.config.Accounts.alive(entry.owner) || !entry.device.Accepts || entry.owner.key != wakePresence.owner.key {
+			return errors.New("设备不在线或暂不可连接")
+		}
+	} else {
+		defer b.mu.Unlock()
+		if b.devices[hostKey] != entry || !b.config.Accounts.alive(entry.owner) || !entry.device.Accepts {
+			return errors.New("设备不在线或暂不可连接")
+		}
 	}
 	if request.mode == ModeView || request.mode == ModeControl {
 		if err := b.checkControlCompatibilityLocked(id, idx.User+"/"+idx.DeviceID, false); err != nil {

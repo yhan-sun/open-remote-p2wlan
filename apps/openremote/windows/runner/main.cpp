@@ -55,6 +55,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::vector<std::string> command_line_arguments = GetCommandLineArguments();
   const bool session_window = !command_line_arguments.empty() &&
                               command_line_arguments.front() == "--session-window";
+  const bool login_launch = command_line_arguments.size() == 1 &&
+                            command_line_arguments.front() == "--launch-at-login";
   const std::wstring instance_name = InstanceName();
   // Keep ownership until process exit, including engine teardown.
   HANDLE instance_mutex = nullptr;
@@ -71,7 +73,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       } else if (::GetLastError() != ERROR_ACCESS_DENIED) {
         return EXIT_FAILURE;
       }
-      if (ShowRunningInstance(instance_name)) return EXIT_SUCCESS;
+      // A delayed Run entry must not bring a manually hidden window back.
+      if (login_launch || ShowRunningInstance(instance_name)) return EXIT_SUCCESS;
       // A slow startup must not turn the timeout into a second main window.
       if (i == 50) return EXIT_FAILURE;
       ::Sleep(200);
@@ -94,7 +97,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project, !session_window);
+  FlutterWindow window(project, !session_window && !login_launch);
   // 844 x 574 visible logical pixels plus the invisible resize borders, shrunk
   // to fit the work area, centred.
   RECT work{};
@@ -118,6 +121,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     // A copy running as administrator still answers a normal launch.
     ::ChangeWindowMessageFilterEx(window.GetHandle(),
         ::RegisterWindowMessageW(L"OpenRemote.ShowMainWindow"), MSGFLT_ALLOW, nullptr);
+    // Only the main window owns a tray icon. At this point Flutter's child
+    // view has its final top-level owner and the plugin is listening.
+    const auto ready = ::RegisterWindowMessageW(L"OpenRemote.MainWindowReady");
+    if (!::SendMessageW(window.GetHandle(), ready, 0, 0) && login_launch) {
+      ::ShowWindow(window.GetHandle(), SW_SHOWMINNOACTIVE);
+    }
   }
 
   ::MSG msg;

@@ -199,4 +199,142 @@ void main() {
     await tester.tap(find.text('一键已读'));
     await tester.pumpAndSettle();
   });
+
+  testWidgets('notification detail renders Markdown including tables and lists', (
+    tester,
+  ) async {
+    const body = '''
+## 维护安排
+请提前保存会话，详见 [内网状态页](http://192.168.1.2/status) 与 **重要提示**。
+
+| 节点 | 时间 | 状态 |
+| --- | :---: | ---: |
+| 华东 | 23:00 | `维护中` |
+| 华南 | 23:30 | 正常 |
+
+- 维护耗时约 5 分钟
+- 如有疑问访问 https://example.com/help
+''';
+    final rawArgs = jsonEncode({
+      'type': 'notifications',
+      'mode': 'light',
+      'lang': 'zh',
+      'accent': 'blue',
+      'loggedIn': true,
+      'readIds': const <String>[],
+      'notifications': [
+        {
+          'id': 'md1',
+          'category': 'maintenance',
+          'title': 'Markdown 维护公告',
+          'body': body,
+          'createdAt': 1765000000,
+        },
+      ],
+    });
+    final decoded = sessionWindowArguments(['multi_window', '3', rawArgs])!;
+
+    tester.view.physicalSize = const Size(760, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(SessionWindowApp(arguments: decoded));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Markdown 维护公告'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('维护安排'), findsOneWidget);
+    expect(find.byType(Table), findsOneWidget);
+    expect(find.text('节点'), findsOneWidget);
+    expect(find.text('华东'), findsOneWidget);
+    expect(find.text('维护中'), findsOneWidget);
+    expect(find.text('•'), findsNWidgets(2));
+    expect(find.textContaining('内网状态页', findRichText: true), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('phone message detail renders wide Markdown table without overflow', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final token = 'b' * 64;
+    final expires = DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600;
+    SharedPreferences.setMockInitialValues({
+      'connection.server': 'http://127.0.0.1:8080',
+      'connection.session': jsonEncode({
+        'server': 'http://127.0.0.1:8080',
+        'user': 'bob@example.com',
+        'token': token,
+        'expires': expires,
+      }),
+    });
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final client = OpenRemoteClient(
+      httpClient: MockClient((request) async {
+        switch (request.url.path) {
+          case '/api/account/notifications':
+            return http.Response(
+              jsonEncode([
+                {
+                  'id': '0123456789abcde0',
+                  'category': 'update',
+                  'title': '手机端表格公告',
+                  'body': '''
+### 兼容矩阵
+
+| 平台 | 架构 | 最低版本 | 编解码 | 备注 |
+| --- | :---: | :---: | :---: | --- |
+| macOS | arm64 | 13.0 | 硬件 | 推荐 |
+| Windows | x64 | 10 | 硬件 | 支持虚拟屏 |
+''',
+                  'createdAt': 1765000000,
+                },
+              ]),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          case '/api/account/devices':
+            return http.Response('[]', 200);
+          case '/api/account':
+            return http.Response(
+              jsonEncode({
+                'user': 'bob@example.com',
+                'devices': 1,
+                'deviceLimit': 8,
+              }),
+              200,
+            );
+          default:
+            return http.Response('{}', 404);
+        }
+      }),
+    );
+
+    await tester.pumpWidget(OpenRemoteApp(client: client));
+    await tester.pumpAndSettle();
+
+    final state = AppScope.of(tester.element(find.byType(AppShell)));
+    await tester.runAsync(() => state.refreshNotifications());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('我的'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('消息中心'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('手机端表格公告'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('兼容矩阵'), findsOneWidget);
+    expect(find.byType(Table), findsOneWidget);
+    expect(find.text('支持虚拟屏'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 3));
+  });
 }

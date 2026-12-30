@@ -25,7 +25,11 @@ enum RemoteFrame {
   static let windowControl: UInt8 = 12
 
   static func limit(_ kind: UInt8) -> Int {
+    #if OPENREMOTE_LOGIN_SCREEN
+    guard kind == command || kind == video else { return 1 }
+    #else
     if kind == clipboardRich { return RemoteClipboard.frameLimit }
+    #endif
     if kind == windowControl { return 64 * 1024 }
     return maxSize
   }
@@ -50,11 +54,18 @@ enum RemoteFrame {
 
   /// Reads frames until the pipe closes.
   static func read(from handle: FileHandle, _ onFrame: (UInt8, Data) -> Void) {
-    while let prefix = readExactly(5, from: handle) {
-      let size = prefix.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
-      let limit = RemoteFrame.limit(prefix[prefix.startIndex])
-      guard (1...limit).contains(size), let body = readExactly(size, from: handle) else { break }
-      onFrame(prefix[prefix.startIndex], body)
+    while true {
+      // The viewer reads for the whole session in one dispatch block.
+      // Drain temporary pipe buffers and parsed JSON after each callback.
+      let received = autoreleasepool { () -> Bool in
+        guard let prefix = readExactly(5, from: handle) else { return false }
+        let kind = prefix[prefix.startIndex]
+        let size = prefix.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
+        guard (1...limit(kind)).contains(size), let body = readExactly(size, from: handle) else { return false }
+        onFrame(kind, body)
+        return true
+      }
+      if !received { return }
     }
   }
 }

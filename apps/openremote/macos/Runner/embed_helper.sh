@@ -29,7 +29,17 @@ mkdir -p "$(dirname "$OUT")"
 if [ -n "$GO" ]; then
   parts=""
   services=""
+  media_parts=""
+  native="$REPO/packages/openremote_native/macos/openremote_native/Sources/openremote_native"
+  # Login agents do not import Flutter or the test application's diagnostics.
+  if [ -f "$SRCROOT/LoginSources/RemoteVideo.swift" ]; then native="$SRCROOT/LoginSources"; fi
   for arch in ${ARCHS:-arm64}; do
+    xcrun --sdk macosx swiftc -swift-version 5 -O -parse-as-library -DOPENREMOTE_LOGIN_SCREEN \
+      -target "$arch-apple-macosx12.0" -o "$DERIVED_FILE_DIR/login-media-$arch" \
+      "$SRCROOT/LoginScreen.swift" "$native/RemoteFrame.swift" "$native/RemoteTrace.swift" \
+      "$native/FrameLatency.swift" "$native/RemoteVideo.swift" "$native/AV1VideoDecoder.swift" \
+      "$native/InputInjector.swift" "$native/RelativeCursorGeometry.swift" "$native/CapsLockEvent.swift"
+    media_parts="$media_parts $DERIVED_FILE_DIR/login-media-$arch"
     goarch="$arch"
     [ "$arch" = "x86_64" ] && goarch="amd64"
     (cd "$REPO" && env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
@@ -49,6 +59,8 @@ if [ -n "$GO" ]; then
   mkdir -p "$(dirname "$resource")"
   /usr/bin/gzip -cn "$DERIVED_FILE_DIR/openremote-pairing" > "$resource"
   /bin/chmod 644 "$resource"
+  lipo -create $media_parts -output "$DERIVED_FILE_DIR/login-media"
+  /usr/bin/gzip -cn "$DERIVED_FILE_DIR/login-media" > "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/login-media.gz"
 elif [ -f "$REPO/.build/open-remote-darwin" ]; then
   cp "$REPO/.build/open-remote-darwin" "$OUT"
 else

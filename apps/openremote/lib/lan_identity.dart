@@ -20,6 +20,7 @@ class LanIdentity {
   final bool macOS;
   // A public pin only. The legacy Keychain locator remains unchanged.
   static const _servicePin = 'lan.identity.service.v1';
+  static const _attempt = 'lan.identity.serviceAttempt.v1';
   String? _provisional;
   static final _valid = RegExp(r'^[0-9a-f]{64}$');
 
@@ -57,30 +58,38 @@ class LanIdentity {
 
   String? get servicePin => macOS ? _prefs.getString(_servicePin) : null;
 
-  Map<String, Object> _serviceArgs(String pin) => {
-    'pin': pin,
-    'slot': _prefs.getString(_reference) ?? _slot(deviceId),
+  String get _identitySlot => _prefs.getString(_reference) ?? _slot(deviceId);
+
+  Map<String, Object> _serviceArgs(String? pin) => {
+    'pin': ?pin,
+    'slot': _identitySlot,
     'managed': _prefs.containsKey(_reference),
   };
 
-  Future<bool> setService(bool enable, String pin, String prompt) async {
-    if (!macOS || !_valid.hasMatch(pin) || _provisional != null) return false;
-    final saved = servicePin;
-    if (!enable && saved != pin || enable && saved != null) return false;
+  /// New pairings have a running helper pin. During an upgrade, native code
+  /// reads the existing slot once and returns only the verified public pin.
+  Future<bool> enroll(String prompt, {String? pin, bool automatic = false}) async {
+    if (!macOS || _provisional != null || servicePin != null ||
+        (pin != null && !_valid.hasMatch(pin))) {
+      return false;
+    }
+    final slot = _identitySlot;
+    if (automatic && _prefs.getString(_attempt) == slot) return false;
     try {
-      final ok = await _channel.invokeMethod<bool>(
-        enable ? 'pairingServiceAdopt' : 'pairingServiceRestore',
+      // Persist before the system dialog, even if the app is quit mid-prompt.
+      if (!await _prefs.setString(_attempt, slot)) return false;
+      if (slot != _identitySlot) return false;
+      final result = await _channel.invokeMethod<String>(
+        'pairingServiceEnroll',
         {..._serviceArgs(pin), 'prompt': prompt},
       );
-      if (ok != true) return false;
-      // SharedPreferences updates its cache before the backing store. Undo a
-      // failed reference change so the in-memory choice matches the last save.
-      final changed = await (enable
-          ? _prefs.setString(_servicePin, pin)
-          : _prefs.remove(_servicePin));
-      if (changed) return true;
+      if (result == null || !_valid.hasMatch(result) ||
+          (pin != null && pin != result) || slot != _identitySlot) {
+        return false;
+      }
+      if (await _prefs.setString(_servicePin, result)) return true;
     } catch (_) {
-      // Restore the last persisted choice below.
+      // Never mark the installation active after a failed authorization.
     }
     await _prefs.reload();
     return false;

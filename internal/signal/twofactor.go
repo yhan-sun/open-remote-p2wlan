@@ -35,6 +35,8 @@ const (
 	recoveryCodeCount  = 10
 	maxFailedAttempts  = 5
 	lockoutDuration    = 15 * time.Minute
+	maxLockoutDuration = 24 * time.Hour
+	lockStrikeResetAge = 24 * time.Hour
 	totpIssuer         = "OpenRemote"
 )
 
@@ -52,7 +54,11 @@ var (
 )
 
 // lockedError reports a temporarily locked account and when it unlocks.
-type lockedError struct{ until time.Time }
+type lockedError struct {
+	until     time.Time
+	triggered bool
+	kind      string
+}
 
 func (e lockedError) Error() string {
 	minutes := int(time.Until(e.until).Round(time.Minute) / time.Minute)
@@ -175,7 +181,11 @@ func (s *AccountStore) updateRecordLocked(user string, change func(*credentialRe
 	if err := change(&record); err != nil {
 		return err
 	}
-	return atomicJSON(file, record)
+	if err := atomicJSON(file, record); err != nil {
+		return err
+	}
+	s.cacheUserAuth(user, record)
+	return nil
 }
 
 func (s *AccountStore) readRecord(user string) (credentialRecord, error) {
@@ -192,20 +202,42 @@ func lockState(record credentialRecord, now time.Time) error {
 	return nil
 }
 
+// lockoutForStrike doubles lockoutDuration on each consecutive lockout strike
+// (15m -> 30m -> 1h -> 2h -> 4h -> 8h -> 16h -> 24h cap).
+func lockoutForStrike(strikes int) time.Duration {
+	if strikes <= 0 {
+		return lockoutDuration
+	}
+	if strikes >= 7 {
+		return maxLockoutDuration
+	}
+	return min(maxLockoutDuration, lockoutDuration<<strikes)
+}
+
 // recordFailure counts a wrong password or code and locks the account on the
-// fifth in a row. It returns the lock error when this attempt locked it.
+// fifth in a row with exponential backoff across consecutive strikes.
+// It returns the lock error when this attempt locked the account.
 func (s *AccountStore) recordFailure(user, kind, ip string) error {
 	var locked error
+	var lockDuration time.Duration
 	now := time.Now()
 	err := s.updateRecord(user, func(record *credentialRecord) error {
 		if record.LockedUntil <= now.Unix() && record.LockedUntil != 0 {
 			record.LockedUntil = 0
 		}
+		if record.LastFailureAt != 0 && record.LockedUntil == 0 && now.Sub(time.Unix(record.LastFailureAt, 0)) >= lockStrikeResetAge {
+			record.LockStrikes = 0
+			record.FailedAttempts = 0
+		}
+		record.LastFailureAt = now.Unix()
 		record.FailedAttempts++
 		if record.FailedAttempts >= maxFailedAttempts {
 			record.FailedAttempts = 0
-			record.LockedUntil = now.Add(lockoutDuration).Unix()
-			locked = lockedError{until: now.Add(lockoutDuration)}
+			lockDuration = lockoutForStrike(record.LockStrikes)
+			until := now.Add(lockDuration)
+			record.LockedUntil = until.Unix()
+			record.LockStrikes++
+			locked = lockedError{until: until, triggered: true, kind: kind}
 		}
 		return nil
 	})
@@ -214,7 +246,7 @@ func (s *AccountStore) recordFailure(user, kind, ip string) error {
 	}
 	s.audit(AuditEvent{Type: "login_failed", User: user, IP: ip, Detail: kind})
 	if locked != nil {
-		s.audit(AuditEvent{Type: "account_locked", User: user, IP: ip, Detail: fmt.Sprintf("连续 %d 次错误", maxFailedAttempts)})
+		s.audit(AuditEvent{Type: "account_locked", User: user, IP: ip, Detail: fmt.Sprintf("连续 %d 次错误（锁定 %d 分钟）", maxFailedAttempts, int(lockDuration/time.Minute))})
 	}
 	return locked
 }
@@ -222,7 +254,7 @@ func (s *AccountStore) recordFailure(user, kind, ip string) error {
 func (s *AccountStore) clearFailures(user, ip string) {
 	now := time.Now().Unix()
 	_ = s.updateRecord(user, func(record *credentialRecord) error {
-		record.FailedAttempts, record.LockedUntil = 0, 0
+		record.FailedAttempts, record.LockedUntil, record.LockStrikes, record.LastFailureAt = 0, 0, 0, 0
 		record.LastLoginIP = ip
 		record.LastLogin = now
 		return nil
@@ -346,19 +378,26 @@ type LoginResult struct {
 	BoundNewDevice bool
 }
 
+type twoFactorLoginResult struct {
+	session        AccountSession
+	ticket         *twoFactorTicket
+	boundNewDevice bool
+	usedRecovery   bool
+}
+
 // completeTwoFactor exchanges a ticket and code for a session.
-func (s *AccountStore) completeTwoFactor(ticket, code, ip string) (AccountSession, *twoFactorTicket, error) {
+func (s *AccountStore) completeTwoFactor(ticket, code, ip string) (twoFactorLoginResult, error) {
 	entry, ok := s.peekTicket(ticket)
 	if !ok {
-		return AccountSession{}, nil, errTwoFactorTicket
+		return twoFactorLoginResult{}, errTwoFactorTicket
 	}
 	record, err := s.readRecord(entry.user)
 	if err != nil || record.Disabled || entry.version != record.SessionVersion {
 		s.dropTicket(ticket)
 		if err == nil && record.Disabled {
-			return AccountSession{}, entry, errAccountDisabled
+			return twoFactorLoginResult{ticket: entry}, errAccountDisabled
 		}
-		return AccountSession{}, entry, errTwoFactorTicket
+		return twoFactorLoginResult{ticket: entry}, errTwoFactorTicket
 	}
 	usedRecovery, err := s.verifySecondFactor(entry.user, code, ip)
 	if err != nil {
@@ -366,12 +405,12 @@ func (s *AccountStore) completeTwoFactor(ticket, code, ip string) (AccountSessio
 		if errors.As(err, &locked) {
 			s.dropTicket(ticket)
 		}
-		return AccountSession{}, entry, err
+		return twoFactorLoginResult{ticket: entry}, err
 	}
 	s.dropTicket(ticket)
-	session, err := s.createSessionFrom(entry.user, entry.device, entry.version, ip, sessionTwoFactor)
+	session, boundNewDevice, err := s.createSessionWithMeta(entry.user, entry.device, entry.version, ip, sessionTwoFactor)
 	if err != nil {
-		return AccountSession{}, entry, err
+		return twoFactorLoginResult{ticket: entry}, err
 	}
 	s.clearFailures(entry.user, ip)
 	detail := "密码 + 验证码"
@@ -379,7 +418,12 @@ func (s *AccountStore) completeTwoFactor(ticket, code, ip string) (AccountSessio
 		detail = "密码 + 恢复码"
 	}
 	s.audit(AuditEvent{Type: "login", User: entry.user, IP: ip, Device: deviceIDOf(entry.device), Detail: detail})
-	return session, entry, nil
+	return twoFactorLoginResult{
+		session:        session,
+		ticket:         entry,
+		boundNewDevice: boundNewDevice,
+		usedRecovery:   usedRecovery,
+	}, nil
 }
 
 func deviceIDOf(device *LoginDevice) string {
@@ -500,9 +544,12 @@ func (s *AccountStore) disableTwoFactor(user, password, code, ip string) error {
 		return err
 	}
 	if err := s.updateRecord(user, func(record *credentialRecord) error {
+		if err := lockState(*record, time.Now()); err != nil {
+			return err
+		}
 		record.TOTPSecret, record.TOTPLastStep, record.RecoveryHashes = "", 0, nil
 		record.TOTPPending, record.TOTPPendingExpires = "", 0
-		record.FailedAttempts = 0
+		record.FailedAttempts, record.LockStrikes, record.LastFailureAt = 0, 0, 0
 		return nil
 	}); err != nil {
 		return err
@@ -579,6 +626,8 @@ func (s *AccountStore) issueSessionLocked(user, deviceID, version string) (Accou
 	if err := atomicJSON(filepath.Join(s.directory, "sessions", id.key+".json"), id); err != nil {
 		return AccountSession{}, errors.New("无法创建登录会话")
 	}
+	s.trackSession(user, id.key, deviceID)
+	s.cacheSession(id)
 	return AccountSession{User: user, Token: token, Expires: id.Expires}, nil
 }
 

@@ -83,7 +83,7 @@ final class RemoteChannel {
       } else {
         result(false)
       }
-    case "pairingServiceAdopt", "pairingServiceRestore", "pairingServiceCertificate", "pairingServiceSign":
+    case "pairingServiceEnroll", "pairingServiceCertificate", "pairingServiceSign":
       if #available(macOS 13.0, *) {
         PairingService.handle(call.method, args) { result($0) }
       } else {

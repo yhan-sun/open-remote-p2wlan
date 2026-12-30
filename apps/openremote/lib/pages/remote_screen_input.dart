@@ -24,6 +24,34 @@ extension _RemoteScreenInput on RemoteScreenState {
         (k.isMetaPressed ? KeyMods.meta : 0);
   }
 
+  int _hardwareSideMods() {
+    final pressed = HardwareKeyboard.instance.physicalKeysPressed;
+    return (pressed.contains(PhysicalKeyboardKey.controlLeft)
+            ? KeySideMods.controlLeft
+            : 0) |
+        (pressed.contains(PhysicalKeyboardKey.controlRight)
+            ? KeySideMods.controlRight
+            : 0) |
+        (pressed.contains(PhysicalKeyboardKey.altLeft)
+            ? KeySideMods.altLeft
+            : 0) |
+        (pressed.contains(PhysicalKeyboardKey.altRight)
+            ? KeySideMods.altRight
+            : 0) |
+        (pressed.contains(PhysicalKeyboardKey.shiftLeft)
+            ? KeySideMods.shiftLeft
+            : 0) |
+        (pressed.contains(PhysicalKeyboardKey.shiftRight)
+            ? KeySideMods.shiftRight
+            : 0) |
+        (pressed.contains(PhysicalKeyboardKey.metaLeft)
+            ? KeySideMods.metaLeft
+            : 0) |
+        (pressed.contains(PhysicalKeyboardKey.metaRight)
+            ? KeySideMods.metaRight
+            : 0);
+  }
+
   String _pointerLockShortcutLabel() {
     final mac = defaultTargetPlatform == TargetPlatform.macOS;
     final combo =
@@ -141,10 +169,8 @@ extension _RemoteScreenInput on RemoteScreenState {
     if (!_pointerLock.supported || widget.localCursor) return;
     if (_pointerLock.locked || _pointerLock.pending) {
       _pointerLock.unlock(reason: PointerLockReason.manual);
-    } else if (_canLockPointer) {
-      _initialFocusDone = true;
-      if (!_focus.hasFocus) _focus.requestFocus();
-      unawaited(_acquirePointerLock());
+    } else {
+      unawaited(lockPointer());
     }
   }
 
@@ -272,11 +298,21 @@ extension _RemoteScreenInput on RemoteScreenState {
       case 'key':
         final code = e['code'];
         if (_wantsHook && code is String) {
+          final rawMods = e['mods'];
+          final rawSideMods = e['sideMods'];
+          final sideMods = rawSideMods is num ? rawSideMods.toInt() : null;
+          final hasSystemMods = rawMods is num || sideMods != null;
+          final systemMods = rawMods is num
+              ? rawMods.toInt()
+              : (sideMods != null ? KeySideMods.toMods(sideMods) : 0);
           _onKey(
             code,
             down: e['down'] == true,
             repeat: e['repeat'] == true,
-            systemMods: (e['mods'] as num?)?.toInt() ?? 0,
+            systemMods: systemMods,
+            systemSideMods: sideMods,
+            hasSystemMods: hasSystemMods,
+            fromHook: true,
           );
         }
       case 'active':
@@ -648,9 +684,25 @@ extension _RemoteScreenInput on RemoteScreenState {
     required bool down,
     bool repeat = false,
     int systemMods = 0,
+    int? systemSideMods,
+    bool hasSystemMods = false,
+    bool fromHook = false,
   }) {
     final viewer = _viewer;
     _keys.hostOs = widget.target.platform;
+    final canSend = viewer != null && _control && widget.displays?.busy != true;
+    // Windows delivers Ctrl/Alt/Shift through Flutter's WM_KEYDOWN/WM_KEYUP
+    // queue while WH_KEYBOARD_LL delivers non-modifier keys immediately.
+    // Release any plain modifier the OS already reports up before matching
+    // shortcuts or forwarding the next hooked key.
+    if (fromHook && hasSystemMods && canSend && _keys.viewerOs == 'windows') {
+      for (final release in _keys.releaseStaleWindowsModifiers(
+        systemMods: systemMods,
+        systemSideMods: systemSideMods,
+      )) {
+        viewer.key(release.code, false);
+      }
+    }
     if (_appSwitchSource != null) {
       if (code == 'Tab') {
         _appSwitchTabDown = down;
@@ -719,27 +771,46 @@ extension _RemoteScreenInput on RemoteScreenState {
         return true;
       case KeepLocal():
         return false;
-      case SendKey(:final code, :final down):
+      case SendKey(code: final sentCode, down: final sentDown):
         // 观看模式: only this side's shortcuts do anything.
-        if (viewer == null || !_control || widget.displays?.busy == true) {
+        if (!canSend) {
           return false;
         }
-        if (_clipboardKeys.contains(code)) {
-          if (!down) _clipboardKeys.remove(code);
+        if (_clipboardKeys.contains(sentCode)) {
+          if (!sentDown) _clipboardKeys.remove(sentCode);
           return true;
+        }
+        // Windows delivers Ctrl/Alt/Shift through Flutter even when the hook
+        // takes the non-modifier key (or a modifier may predate focus).
+        // Restore held plain modifiers before clipboard chords and forwarding
+        // so fast combos like Shift+; or Ctrl+V never lose their modifier.
+        if (sentDown &&
+            _keys.viewerOs == 'windows' &&
+            KeyMods.of(code) == 0 &&
+            (systemMods & KeyMods.plain != 0 ||
+                (systemSideMods != null &&
+                    systemSideMods & KeySideMods.plainMask != 0))) {
+          for (final mod in _keys.restoreWindowsModifiers(
+            systemMods: systemMods,
+            systemSideMods: systemSideMods,
+            hardwareSideMods: _hardwareSideMods(),
+            passthrough: _hooked,
+          )) {
+            viewer.key(mod.code, true);
+          }
         }
         final clipboard = _clipboard;
         if (clipboard != null &&
             clipboard.allowed &&
             _clipboardActive &&
             _keys.remoteCommandHeld &&
-            down &&
+            sentDown &&
             !repeat &&
             _keys.mods & (KeyMods.shift | KeyMods.alt) == 0) {
-          if (code == 'KeyV') {
-            _clipboardKeys.add(code);
+          if (sentCode == 'KeyV') {
+            _clipboardKeys.add(sentCode);
             unawaited(
-              clipboard.pasteToRemote(() => _clipboardChord(viewer, code)).then(
+              clipboard.pasteToRemote(() => _clipboardChord(viewer, sentCode)).then(
                 (ok) {
                   if (!ok && _clipboardActive && viewer == _viewer) {
                     _showClipboardNotice();
@@ -749,15 +820,15 @@ extension _RemoteScreenInput on RemoteScreenState {
             );
             return true;
           }
-          if ((code == 'KeyC' || code == 'KeyX') && !clipboard.rich) {
-            _clipboardKeys.add(code);
+          if ((sentCode == 'KeyC' || sentCode == 'KeyX') && !clipboard.rich) {
+            _clipboardKeys.add(sentCode);
             unawaited(
-              clipboard.copyFromSelection(() => _clipboardChord(viewer, code)),
+              clipboard.copyFromSelection(() => _clipboardChord(viewer, sentCode)),
             );
             return true;
           }
         }
-        viewer.key(code, down);
+        viewer.key(sentCode, sentDown);
         return true;
     }
   }

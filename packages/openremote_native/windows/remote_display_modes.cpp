@@ -11,6 +11,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -70,7 +71,9 @@ flutter::EncodableList List(std::string* current, const std::wstring& device) {
   mode.dmSize = sizeof(mode);
   for (DWORD i = 0; ::EnumDisplaySettingsW(name, i, &mode); ++i) {
     // Same colour depth and orientation as now; nothing tiny.
-    if (Compatible(mode, now) && IsTiming(mode) && mode.dmPelsWidth >= 800 && mode.dmPelsHeight >= 600) {
+    if (Compatible(mode, now) && IsTiming(mode) &&
+        (std::max)(mode.dmPelsWidth, mode.dmPelsHeight) >= 800 &&
+        (std::min)(mode.dmPelsWidth, mode.dmPelsHeight) >= 600) {
       sizes[{mode.dmPelsWidth, mode.dmPelsHeight}].insert(mode.dmDisplayFrequency);
     }
     mode.dmSize = sizeof(mode);

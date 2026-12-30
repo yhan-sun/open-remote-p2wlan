@@ -68,6 +68,7 @@ class RemoteScreen extends StatefulWidget {
     this.preferredBitrate,
     this.preferredLimit,
     this.preferredFps,
+    this.streamFpsLimit,
     this.localCursor = true,
     this.onLocalCursorChanged,
     this.nativeTouch = false,
@@ -86,6 +87,7 @@ class RemoteScreen extends StatefulWidget {
     this.sendShortcuts = false,
     this.onLocalShortcut,
     this.onHookUnavailable,
+    this.onUseSoftwareDecode,
     this.hideWindowsHdr = false,
     this.windowsHdrExclusions = const [],
   });
@@ -102,6 +104,9 @@ class RemoteScreen extends StatefulWidget {
 
   /// The hook could not start: 'permission' (macOS Accessibility is off).
   final ValueChanged<String>? onHookUnavailable;
+
+  /// Requests switching the active session to local software (CPU) decoding.
+  final VoidCallback? onUseSoftwareDecode;
 
   /// The host's privacy screen, lock and sound: filled from its
   /// session-state, and changes made in the UI are sent to it.
@@ -157,6 +162,7 @@ class RemoteScreen extends StatefulWidget {
   final int? preferredBitrate;
   final Size? preferredLimit;
   final int? preferredFps;
+  final int? streamFpsLimit;
 
   @override
   State<RemoteScreen> createState() => RemoteScreenState();
@@ -185,11 +191,15 @@ class RemoteScreenState extends State<RemoteScreen>
       _pointerLock.unlock(reason: PointerLockReason.manual);
       return false;
     }
-    if (!_canLockPointer) return false;
-    _initialFocusDone = true;
-    if (!_focus.hasFocus) _focus.requestFocus();
+    return lockPointer();
+  }
+
+  Future<bool> lockPointer() {
+    if (!_canLockPointer) return Future.value(false);
+    focusPicture();
     return _acquirePointerLock();
   }
+
   @override
   ValueListenable<RemoteStats>? get ctlStats => widget.stats;
   @override
@@ -232,6 +242,7 @@ class RemoteScreenState extends State<RemoteScreen>
       if (_canUsePointer) _viewer?.moveRelative(dx, dy);
     },
     onTransition: _onPointerLockTransition,
+    onLockFailed: () => _showPointerLockNotice(PointerLockNotice.failed),
   );
   Timer? _pointerLockNoticeTimer;
   PointerLockNotice? _pointerLockNotice;
@@ -502,6 +513,7 @@ class RemoteScreenState extends State<RemoteScreen>
       unawaited(_viewer?.setSmooth(widget.smooth));
     }
     if (oldWidget.preferredLimit != widget.preferredLimit ||
+        oldWidget.streamFpsLimit != widget.streamFpsLimit ||
         oldWidget.preferredFps != widget.preferredFps) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _restorePreferredQuality();
@@ -776,6 +788,7 @@ class RemoteScreenState extends State<RemoteScreen>
       extendedSizes: stats.extendedSizes,
       modes: stats.streamModes,
       fps: streamDisplayFrameRate(fps, refresh),
+      fpsLimit: widget.streamFpsLimit,
     );
     if (format.fixedSize && experimentalStreamSize(format.limit)) {
       if (_startupCodec.take(stats) case final String codec) {
@@ -868,9 +881,13 @@ class RemoteScreenState extends State<RemoteScreen>
   }
 
   void setSoftwareDecode(bool on) {
-    if (!mounted) return;
+    if (!mounted || !VideoChoice.supportsSoftwareDecode) return;
     unawaited(VideoChoice.setSoftwareDecode(on));
-    if (_phase != RemotePhase.streaming) return;
+    if (_phase == RemotePhase.failed ||
+        _phase == RemotePhase.ended ||
+        _phase == RemotePhase.waiting) {
+      return;
+    }
     if (widget.target.isAssist) {
       final zh = S.of(context).isZh;
       showSessionHint(
@@ -983,6 +1000,7 @@ class RemoteScreenState extends State<RemoteScreen>
     final stats = widget.stats?.value;
     widget.streamStalls?.event(
       e,
+      fullScreen: e['kind'] == 'local-frame-stats' ? OpenRemoteNative.fullScreen.value : null,
       adjusting:
           widget.displays?.busy == true ||
           _bitrateChange != null ||
@@ -1146,7 +1164,19 @@ class RemoteScreenState extends State<RemoteScreen>
         _checkSoftwareDecode();
       case 'decode-failed':
         if (widget.stats?.value case final stats?) {
-          _decodeNotice.failed(context, stats, _useH264);
+          _decodeNotice.failed(
+            context,
+            stats,
+            _useH264,
+            useSoftware: () {
+              final handler = widget.onUseSoftwareDecode;
+              if (handler != null) {
+                handler();
+              } else {
+                setSoftwareDecode(true);
+              }
+            },
+          );
         }
       case 'frame-stats':
         _statsTracker.applyHostFrameStats(

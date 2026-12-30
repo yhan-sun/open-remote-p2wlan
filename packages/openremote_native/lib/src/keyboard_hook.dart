@@ -13,8 +13,9 @@ import 'package:flutter/services.dart';
 /// tap, needs Accessibility) and Windows (a low-level keyboard hook).
 ///
 /// Taken keys arrive as [events] instead of Flutter key events:
-/// `{kind: key, code: 'KeyV', down: true, repeat: false}`. Exceptions (and,
-/// on macOS, Shift/Control/Option/Command themselves) still reach Flutter
+/// `{kind: key, code: 'KeyV', down: true, repeat: false, mods: 1}` (plus
+/// `sideMods` on Windows for exact left/right modifier bits). Exceptions (and,
+/// on macOS/Windows, plain modifiers themselves) still reach Flutter
 /// and the system. `{kind: active, active: false}` means the window lost
 /// the front and the hook was let go; `true` when it is back and taken
 /// again.

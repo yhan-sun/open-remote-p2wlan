@@ -7,6 +7,8 @@ package signal
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -453,18 +455,35 @@ func TestTakeOverDevice(t *testing.T) {
 	if msg, err := Read(ctx, host); err != nil || msg.Kind != "request" {
 		t.Fatalf("no request: %v %+v", err, msg)
 	}
-	// The app starts a new host connection once the old one closes.
-	returned := make(chan struct{})
+	// The takeover POST waits for the next host. Run it in the background
+	// so all websocket assertions (including register) stay on the test goroutine.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+laptop.Token)
+	result := make(chan error, 1)
 	go func() {
-		defer close(returned)
-		_ = readUntilClosed(ctx, host)
-		register()
+		resp, err := server.Client().Do(req)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				err = fmt.Errorf("takeover: got %s, want 204", resp.Status)
+			}
+		}
+		result <- err
 	}()
-	accountRequest(t, server.URL, "POST", path, laptop.Token, nil, 204, nil)
-	select {
-	case <-returned:
-	case <-ctx.Done():
-		t.Fatal("host did not finish re-registering")
+	// "end" is sent before the old host is unregistered. Only the socket
+	// closing guarantees that the directory entry has been removed.
+	if msg, err := Read(ctx, host); err != nil || msg.Kind != "end" {
+		t.Fatalf("expected host end: %v %+v", err, msg)
+	}
+	if err := readUntilClosed(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	register()
+	if err := <-result; err != nil {
+		t.Fatal(err)
 	}
 }
 

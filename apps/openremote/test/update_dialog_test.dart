@@ -113,6 +113,34 @@ void main() {
     expect(find.text('Home'), findsOneWidget);
   });
 
+  testWidgets('local restart countdown banner inherits plain text style above Scaffold', (
+    tester,
+  ) async {
+    final appearance = ORAppearance();
+    final state = AppState(appearance: appearance);
+    state.updateRestartIn = 4;
+    addTearDown(() {
+      state.dispose();
+      appearance.dispose();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ORTheme.build(brightness: Brightness.light),
+        builder: (_, child) => LocalUpdateNotice(state: state, child: child!),
+        home: const SizedBox.shrink(),
+      ),
+    );
+    final label = find.textContaining('4 seconds');
+    expect(label, findsOneWidget);
+    final element = tester.element(label);
+    final material = element.findAncestorWidgetOfExactType<Material>();
+    expect(material?.type, MaterialType.transparency);
+    final effective = DefaultTextStyle.of(element).style.merge(
+      tester.widget<Text>(label).style,
+    );
+    expect(effective.decoration, TextDecoration.none);
+  });
+
   testWidgets(
     'phone About pushes an update page with retry, progress and install',
     (tester) async {
@@ -297,6 +325,100 @@ void main() {
     expect(tester.getTopLeft(notes).dy, lessThan(notesTop));
     expect(fixedWidgets.map(tester.getTopLeft).toList(), originalPositions);
     expect(restart.hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('only the release notes scroll inside UpdatePage', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+
+    final longNotes = [
+      for (var i = 1; i <= 35; i++) '- 更新条目 $i：优化跨平台连接稳定性与弱网恢复表现',
+    ].join('\n');
+    final updates = ReleaseUpdates(
+      platform: TargetPlatform.iOS,
+      installedBuild: () async => PackageInfo(
+        appName: 'OpenRemote',
+        packageName: 'org.openremote.app',
+        version: '0.5.0',
+        buildNumber: '125',
+      ),
+      client: UnsignedFeed(
+        MockClient(
+          (_) async => http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'min_version': '0.6.0',
+                'releases': [
+                  {
+                    'tag_name': 'v0.6.0',
+                    'prerelease': false,
+                    'draft': false,
+                    'body': longNotes,
+                    'assets': <Object>[],
+                  },
+                ],
+              }),
+            ),
+            200,
+          ),
+        ),
+      ),
+    );
+    await updates.check();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ORTheme.build(brightness: Brightness.light),
+        home: UpdatePage(
+          updates: updates,
+          prepareToQuit: () async {},
+          policyNotice: true,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final button = find.widgetWithText(ORButton, 'Open release page');
+    final heading = find.text('New version v0.6.0 available');
+    final firstItem = find.textContaining('更新条目 1：');
+    expect(button.hitTestable(), findsOneWidget);
+    expect(tester.getRect(button).bottom, lessThanOrEqualTo(844));
+
+    final scrollable = find.descendant(
+      of: find.byType(ORCard),
+      matching: find.byType(Scrollable),
+    );
+    expect(scrollable, findsOneWidget);
+    final position = tester.state<ScrollableState>(scrollable).position;
+    expect(position.maxScrollExtent, greaterThan(0));
+
+    final fixedBefore = [
+      tester.getTopLeft(heading),
+      tester.getTopLeft(button),
+    ];
+    final firstBefore = tester.getTopLeft(firstItem).dy;
+
+    await tester.drag(scrollable, const Offset(0, -180));
+    await tester.pumpAndSettle();
+
+    expect(position.pixels, greaterThan(0));
+    expect(tester.getTopLeft(firstItem).dy, lessThan(firstBefore));
+    expect(
+      [tester.getTopLeft(heading), tester.getTopLeft(button)],
+      fixedBefore,
+    );
+    expect(button.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Compact / landscape height also stays overflow-free with action visible.
+    tester.view.physicalSize = const Size(640, 390);
+    await tester.pumpAndSettle();
+    expect(button.hitTestable(), findsOneWidget);
+    expect(tester.getRect(button).bottom, lessThanOrEqualTo(390));
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -734,6 +856,80 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('desktop update dialog renders Markdown table release notes cleanly', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final demoBefore = AppState.demoMode;
+    AppState.demoMode = false;
+    addTearDown(() => AppState.demoMode = demoBefore);
+    final appearance = ORAppearance();
+    final updates = ReleaseUpdates(
+      platform: TargetPlatform.macOS,
+      includePreviews: true,
+      installedBuild: () async => PackageInfo(
+        appName: 'OpenRemote',
+        packageName: 'org.openremote.app',
+        version: '0.4.9',
+        buildNumber: '124',
+      ),
+      client: MockClient(
+        (_) async => http.Response.bytes(
+          utf8.encode(
+            jsonEncode([
+              {
+                'tag_name': 'v0.5.0',
+                'prerelease': false,
+                'body': '''
+## 性能对比
+
+| 场景 | 旧版 | 新版 |
+| --- | :---: | ---: |
+| 4K60 | 28ms | **14ms** |
+''',
+                'assets': [
+                  {'name': 'open-remote-macos-arm64.zip'},
+                ],
+              },
+            ]),
+          ),
+          200,
+        ),
+      ),
+    );
+    final state = AppState(appearance: appearance, updates: updates);
+    addTearDown(() {
+      state.dispose();
+      appearance.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ORTheme.build(brightness: Brightness.light),
+        home: AppScope(
+          state: state,
+          child: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showUpdateDialog(context),
+                child: const Text('Show update'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Show update'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('性能对比'), findsOneWidget);
+    expect(find.byType(Table), findsOneWidget);
+    expect(find.text('4K60'), findsOneWidget);
+    expect(find.textContaining('14ms', findRichText: true), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _DialogLinuxInstaller extends ReleaseInstaller {

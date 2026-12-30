@@ -270,6 +270,9 @@ type Message struct {
 	ReplacePresence   bool               `json:"replacePresence,omitempty"`
 	LANBusySupported  bool               `json:"lanBusySupported,omitempty"`
 	LANBusy           bool               `json:"lanBusy,omitempty"`
+	WakeFiles         bool               `json:"wakeFiles,omitempty"`
+	WakeTerminal      bool               `json:"wakeTerminal,omitempty"`
+	WakeSupported     bool               `json:"wakeSupported,omitempty"`
 	Trickle           bool               `json:"trickle,omitempty"`
 	Candidate         string             `json:"candidate,omitempty"`
 	Handoff           bool               `json:"handoff,omitempty"`

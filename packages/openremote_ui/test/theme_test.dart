@@ -57,7 +57,19 @@ void main() {
         final colors = theme.extension<ORColors>()!;
         expect(colors.brightness, b);
         expect(colors.accent, a.resolve(b));
-        expect(theme.extension<ORTextStyles>(), isNotNull);
+        final text = theme.extension<ORTextStyles>()!;
+        for (final style in [
+          text.display,
+          text.title,
+          text.headline,
+          text.body,
+          text.bodyStrong,
+          text.label,
+          text.caption,
+          text.mono,
+        ]) {
+          expect(style.decoration, TextDecoration.none);
+        }
         expect(theme.iconTheme.weight, AppIcons.defaultWeight);
         expect(theme.iconTheme.fill, AppIcons.defaultFill);
         expect(theme.iconTheme.opticalSize, AppIcons.defaultOpticalSize);

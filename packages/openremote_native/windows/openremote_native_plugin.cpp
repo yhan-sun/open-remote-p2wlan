@@ -62,6 +62,7 @@ constexpr DWORD kColorDefault = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
 constexpr DWORD kColorNone = 0xFFFFFFFE;     // DWMWA_COLOR_NONE
 
 constexpr UINT kTrayCallbackMessage = WM_APP + 0x42;
+constexpr UINT_PTR kTrayRetry = 0x4F525452;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT_PTR kTrayMenuOpen = 1001;
 constexpr UINT_PTR kTrayMenuQuit = 1002;
@@ -69,6 +70,7 @@ constexpr UINT_PTR kTrayMenuSettings = 1003;
 constexpr UINT_PTR kTrayMenuAbout = 1004;
 constexpr wchar_t kRunRegKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValueName[] = L"OpenRemote";
+constexpr wchar_t kLoginArgument[] = L" --launch-at-login";
 
 std::wstring CurrentExeQuoted() {
   std::wstring path(MAX_PATH, L'\0');
@@ -95,6 +97,35 @@ bool ReadLaunchAtLogin() {
   return status == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t);
 }
 
+bool WriteLoginCommand(HKEY key, const std::wstring& exe) {
+  if (exe.empty()) return false;
+  const std::wstring cmd = exe + kLoginArgument;
+  if (cmd.size() > 260) return false;  // Run key command line limit.
+  const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+  return ::RegSetValueExW(key, kRunValueName, 0, REG_SZ,
+                          reinterpret_cast<const BYTE*>(cmd.c_str()), bytes) == ERROR_SUCCESS;
+}
+
+// Upgrade only the old, argument-free entry written by this installed copy.
+// Leave other installations and user-supplied arguments untouched.
+void UpgradeLoginCommand() {
+  HKEY key = nullptr;
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+    return;
+  }
+  const auto exe = CurrentExeQuoted();
+  wchar_t value[261]{};
+  DWORD type = 0;
+  DWORD bytes = sizeof(value);
+  if (exe.size() < ARRAYSIZE(value) &&
+      ::RegQueryValueExW(key, kRunValueName, nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes) == ERROR_SUCCESS &&
+      type == REG_SZ && bytes == (exe.size() + 1) * sizeof(wchar_t) && value[exe.size()] == L'\0' &&
+      ::CompareStringOrdinal(value, -1, exe.c_str(), -1, TRUE) == CSTR_EQUAL) {
+    WriteLoginCommand(key, exe);
+  }
+  ::RegCloseKey(key);
+}
+
 bool WriteLaunchAtLogin(bool enabled) {
   HKEY key = nullptr;
   const DWORD access = KEY_SET_VALUE | KEY_QUERY_VALUE;
@@ -104,12 +135,7 @@ bool WriteLaunchAtLogin(bool enabled) {
   }
   bool ok = false;
   if (enabled) {
-    const std::wstring cmd = CurrentExeQuoted();
-    if (!cmd.empty()) {
-      const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
-      ok = ::RegSetValueExW(key, kRunValueName, 0, REG_SZ,
-                            reinterpret_cast<const BYTE*>(cmd.c_str()), bytes) == ERROR_SUCCESS;
-    }
+    ok = WriteLoginCommand(key, CurrentExeQuoted());
   } else {
     const LONG status = ::RegDeleteValueW(key, kRunValueName);
     ok = status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
@@ -406,13 +432,33 @@ static void WINAPI DiagnosticWifi(PWLAN_NOTIFICATION_DATA data, PVOID) {
 }
 
 static void ObserveWifi() {
+  // Load wlanapi.dll dynamically so Windows Server (where Wireless LAN Service
+  // is absent by default) can launch without a missing-DLL loader crash.
+  HMODULE wlan = ::LoadLibraryExW(L"wlanapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!wlan) wlan = ::LoadLibraryW(L"wlanapi.dll");
+  if (!wlan) return;
+  using OpenFn = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
+  using RegisterFn = DWORD(WINAPI*)(HANDLE, DWORD, BOOL, WLAN_NOTIFICATION_CALLBACK, PVOID, PVOID, PDWORD);
+  using CloseFn = DWORD(WINAPI*)(HANDLE, PVOID);
+  auto open = reinterpret_cast<OpenFn>(::GetProcAddress(wlan, "WlanOpenHandle"));
+  auto reg = reinterpret_cast<RegisterFn>(::GetProcAddress(wlan, "WlanRegisterNotification"));
+  auto close = reinterpret_cast<CloseFn>(::GetProcAddress(wlan, "WlanCloseHandle"));
+  if (!open || !reg || !close) {
+    ::FreeLibrary(wlan);
+    return;
+  }
   DWORD version = 0;
   HANDLE client = nullptr;
-  if (WlanOpenHandle(2, nullptr, &version, &client) != ERROR_SUCCESS) return;
-  // Like the native watchdog, this subscription has process lifetime.
-  if (WlanRegisterNotification(client, WLAN_NOTIFICATION_SOURCE_ACM, TRUE,
-        DiagnosticWifi, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-    WlanCloseHandle(client, nullptr);
+  if (open(2, nullptr, &version, &client) != ERROR_SUCCESS) {
+    ::FreeLibrary(wlan);
+    return;
+  }
+  // Like the native watchdog, this subscription (and module ref) has process lifetime.
+  if (reg(client, WLAN_NOTIFICATION_SOURCE_ACM, TRUE,
+        DiagnosticWifi, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+    close(client, nullptr);
+    ::FreeLibrary(wlan);
+  }
 }
 
 // static
@@ -543,7 +589,7 @@ void OpenRemoteNativePlugin::EnsureTrayIcon(HWND hwnd) {
   if (!icon) icon = ::LoadIconW(nullptr, IDI_APPLICATION);
   nid.hIcon = icon;
   wcsncpy_s(nid.szTip, AppNameW(), _TRUNCATE);
-  if (::Shell_NotifyIconW(NIM_ADD, &nid)) {
+  if (::Shell_NotifyIconW(NIM_ADD, &nid) || ::Shell_NotifyIconW(NIM_MODIFY, &nid)) {
     tray_hwnd_ = hwnd;
     if (!terminal_peers_.empty()) UpdateTrayTip();
   }
@@ -576,7 +622,6 @@ void OpenRemoteNativePlugin::ShowFromTray(HWND hwnd) {
   if (!hwnd) return;
   ::ShowWindow(hwnd, ::IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
   ::SetForegroundWindow(hwnd);
-  RemoveTrayIcon();
 }
 
 void OpenRemoteNativePlugin::ShowTrayMenu(HWND hwnd) {
@@ -605,7 +650,6 @@ void OpenRemoteNativePlugin::ShowTrayMenu(HWND hwnd) {
     channel_->InvokeMethod("trayAction", std::make_unique<flutter::EncodableValue>("openAbout"));
   } else if (cmd == kTrayMenuQuit) {
     allow_close_ = true;
-    RemoveTrayIcon();
     ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
   }
 }
@@ -635,15 +679,27 @@ std::optional<LRESULT> OpenRemoteNativePlugin::HandleWindowProc(HWND hwnd, UINT 
   }
   // The runner of a second launch asks the running one to come back.
   static const UINT show_message = ::RegisterWindowMessageW(L"OpenRemote.ShowMainWindow");
+  static const UINT main_ready = ::RegisterWindowMessageW(L"OpenRemote.MainWindowReady");
   static const UINT taskbar_created = ::RegisterWindowMessageW(L"TaskbarCreated");
+  if (message == main_ready && ::GetPropW(hwnd, L"OpenRemote.MainWindow") && !main_window_) {
+    main_window_ = true;
+    UpgradeLoginCommand();
+    EnsureTrayIcon(hwnd);
+    return (tray_hwnd_ || ::SetTimer(hwnd, kTrayRetry, 2000, nullptr)) ? 1 : 0;
+  }
   if (message == show_message) {
     ShowFromTray(hwnd);
     return 0;
   }
-  if (message == taskbar_created && tray_hwnd_) {
-    // Explorer restarted and dropped every icon.
-    tray_hwnd_ = nullptr;
+  if (main_window_ && (message == taskbar_created || (message == WM_TIMER && wparam == kTrayRetry))) {
+    // Explorer can be late at login, or restart and lose all its icons.
+    if (message == taskbar_created) tray_hwnd_ = nullptr;
     EnsureTrayIcon(hwnd);
+    if (tray_hwnd_) {
+      ::KillTimer(hwnd, kTrayRetry);
+    } else if (!::SetTimer(hwnd, kTrayRetry, 2000, nullptr) && !::IsWindowVisible(hwnd)) {
+      ::ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    }
   }
   // Installers (Restart Manager) and signing out must be able to end the app.
   if (message == WM_QUERYENDSESSION) allow_close_ = true;
@@ -662,6 +718,7 @@ std::optional<LRESULT> OpenRemoteNativePlugin::HandleWindowProc(HWND hwnd, UINT 
     return 0;
   }
   if (message == WM_DESTROY) {
+    if (main_window_) ::KillTimer(hwnd, kTrayRetry);
     RemoveTrayIcon();
   }
   if (message == WM_SETICON && wparam == ICON_SMALL && tray_hwnd_ == hwnd && lparam != 0) {
@@ -1344,10 +1401,7 @@ void OpenRemoteNativePlugin::HandleMethodCall(
   }
 
   if (method == "showWindow") {
-    if (HWND hwnd = Window()) {
-      ::ShowWindow(hwnd, ::IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
-      ::SetForegroundWindow(hwnd);
-    }
+    ShowFromTray(Window());
     result->Success();
     return;
   }
@@ -1394,15 +1448,8 @@ void OpenRemoteNativePlugin::HandleMethodCall(
 
   if (method == "terminalPeers") {
     const auto* peers = std::get_if<std::string>(call.arguments());
-    if (peers && !peers->empty()) {
-      terminal_peers_ = *peers;
-      EnsureTrayIcon(Window());
-      UpdateTrayTip();
-    } else {
-      terminal_peers_.clear();
-      RemoveTrayIcon();
-      if (close_to_tray_ && !::IsWindowVisible(Window())) EnsureTrayIcon(Window());
-    }
+    terminal_peers_ = peers ? *peers : "";
+    UpdateTrayTip();
     result->Success();
     return;
   }
@@ -1427,7 +1474,6 @@ void OpenRemoteNativePlugin::HandleMethodCall(
       return;
     }
     close_to_tray_ = (*action == "tray");
-    if (!close_to_tray_) RemoveTrayIcon();
     result->Success();
     return;
   }

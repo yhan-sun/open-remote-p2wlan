@@ -74,7 +74,8 @@ class ToolbarMenu {
               item.detail,
               item.badge,
               action('$id:${item.label}', item.enabled ? item.onTap : null),
-              if (item.children != null) encode(item.children!, id),
+              item.children == null ? null : encode(item.children!, id),
+              item.isKeyCombo,
             ],
             ORMenuSlider() => [
               'slider',
@@ -116,7 +117,8 @@ class ToolbarMenu {
             detail: row[7],
             badge: row[8],
             onTap: tap(row[9]),
-            children: row.length > 10 ? restore(row[10], send) : null,
+            children: row.length > 10 && row[10] != null ? restore(row[10], send) : null,
+            isKeyCombo: row.length > 11 && row[11] == true,
           ),
           'slider' => ORMenuSlider(
             label: row[1],

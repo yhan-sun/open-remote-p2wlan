@@ -65,6 +65,7 @@ func TestFlutterWebIsServedAtRoot(t *testing.T) {
 	root := get("/")
 	if root.Code != 200 || root.Body.String() != "flutter-fixture" ||
 		!strings.Contains(root.Header().Get("Content-Security-Policy"), "'wasm-unsafe-eval'") ||
+		!strings.Contains(root.Header().Get("Content-Security-Policy"), "connect-src 'self' ws: wss:") ||
 		!strings.Contains(root.Header().Get("Content-Security-Policy"), "base-uri 'self'") {
 		t.Fatal("Flutter app or policy missing at /")
 	}

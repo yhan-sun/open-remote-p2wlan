@@ -334,22 +334,6 @@ class _PairingServiceRow extends StatelessWidget {
   const _PairingServiceRow(this.lan);
   final LanDirectory lan;
 
-  Future<void> _change(BuildContext context, bool enable) async {
-    final s = S.of(context);
-    if (!await _confirm(
-      context,
-      s.macPairingService,
-      enable ? s.macPairingInstall : s.macPairingRestore,
-      enable ? s.macPairingEnable : s.macPairingRestoreButton,
-    )) {
-      return;
-    }
-    final ok = await lan.setPairingService(enable, s.macPairingAdmin);
-    if (context.mounted) {
-      showOUToast(context, ok ? s.macPairingSaved : s.macPairingFailed);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
@@ -358,18 +342,21 @@ class _PairingServiceRow extends StatelessWidget {
       icon: Icons.verified_user_outlined,
       plainIcon: true,
       title: s.macPairingService,
-      subtitle: enabled && lan.identityUnavailable
+      subtitle: !enabled
+          ? s.macPairingPending
+          : lan.identityUnavailable
           ? s.macPairingUnavailable
-          : enabled != lan.usingPairingService
-          ? s.macPairingSaved
-          : s.macPairingHint,
+          : lan.usingPairingService
+          ? s.macPairingHint
+          : s.macPairingSaved,
       trailing: lan.changingPairingService
           ? const ORLoading(size: 18)
-          : ORSwitch(
-              value: enabled,
-              onChanged: enabled || lan.ready
-                  ? (value) => unawaited(_change(context, value))
-                  : null,
+          : enabled
+          ? null
+          : ORButton(
+              label: s.macPairingAuthorize,
+              size: ORButtonSize.small,
+              onPressed: lan.retryPairingAuthorization,
             ),
     );
   }
@@ -386,7 +373,11 @@ class _LanList extends StatelessWidget {
     final searching = lan.searching;
     final failed = lan.failed || lan.discoverFailed || lan.identityUnavailable;
     final info = lan.identityUnavailable
-        ? s.lanKeyUnavailable
+        ? lan.pairingServiceEnabled
+              ? s.macPairingUnavailable
+              : lan.serviceSupported
+              ? s.macPairingSearch
+              : s.lanKeyUnavailable
         : lan.failed
         ? s.lanFailure
         : lan.discoverFailed
@@ -605,7 +596,7 @@ class _LanList extends StatelessWidget {
               icon: ORIcons.refresh,
               variant: ORButtonVariant.ghost,
               size: ORButtonSize.small,
-              onPressed: lan.refresh,
+              onPressed: () => lan.refresh(fromPairingPage: true),
             ),
           ],
         ),

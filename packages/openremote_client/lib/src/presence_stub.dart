@@ -7,6 +7,7 @@ import 'http_client_stub.dart';
 
 /// Browsers are not devices of the account: no presence.
 class PresenceConnection {
+  bool get wakeSupported => false;
   PresenceConnection reconnect() => this;
   void setDisplayReady(bool ready) {}
   void setLanBusy(bool busy) {}
@@ -18,5 +19,6 @@ PresenceConnection? openPresence(Uri origin, String token, Map<String, Object> d
         bool Function(String host) isPrivateHost, ProxySettings proxy, void Function(bool online)? onState, void Function()? onDevicesChanged, void Function(String requestId)? onListApps,
         void Function(Object? tool)? onDeviceTool, void Function(Object? invite)? onDisplayInvite, bool displayReady,
         Future<Map<String, Object>> Function()? refreshDevice, [void Function(Object?)? onDeviceUpdate, void Function()? onNotificationsChanged,
-        Future<String> Function(String, String, String, String)? onTakeover, void Function(String)? onTakeoverEnded]) =>
+        Future<String> Function(String, String, String, String)? onTakeover, void Function(String)? onTakeoverEnded,
+        bool wakeFiles = false, bool wakeTerminal = false, void Function(String mode)? onWakeService]) =>
     null;

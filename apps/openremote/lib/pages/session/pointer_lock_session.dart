@@ -40,6 +40,7 @@ class PointerLockSession {
     required this.onStateChanged,
     required this.onMoveRelative,
     this.onTransition,
+    this.onLockFailed,
     PointerLockRequest? requestLock,
     PointerLockRectUpdate? updateLockRect,
     PointerLockRelease? requestUnlock,
@@ -54,6 +55,7 @@ class PointerLockSession {
   final VoidCallback onStateChanged;
   final void Function(int dx, int dy) onMoveRelative;
   final void Function(bool locked, PointerLockReason reason)? onTransition;
+  final VoidCallback? onLockFailed;
   final PointerLockRequest _requestLock;
   final PointerLockRectUpdate _updateLockRect;
   final PointerLockRelease _requestUnlock;
@@ -114,6 +116,7 @@ class PointerLockSession {
     _pending = false;
     if (!ok) {
       _swallowButtons = 0;
+      onLockFailed?.call();
       return false;
     }
     _locked = true;
@@ -227,7 +230,7 @@ class PointerLockSession {
   }
 }
 
-enum PointerLockNotice { ready, locked, unlocked }
+enum PointerLockNotice { ready, locked, unlocked, failed }
 
 /// Top-of-viewport transient pill shown briefly when pointer lock changes.
 class PointerLockBanner extends StatelessWidget {
@@ -248,6 +251,7 @@ class PointerLockBanner extends StatelessWidget {
     final mac = defaultTargetPlatform == TargetPlatform.macOS;
     final (before, after) = switch (notice) {
       PointerLockNotice.ready => (s.clickOrPress, s.lockPointer),
+      PointerLockNotice.failed => (s.lockFailedRetry, s.relockPointer),
       PointerLockNotice.locked => (mac ? s.mouseLocked : s.pressToRelease, s.releasePointer),
       PointerLockNotice.unlocked => (s.clickOrPressAfterUnlock, s.relockPointer),
     };
@@ -277,10 +281,6 @@ class PointerLockBanner extends StatelessWidget {
     );
   }
 
-  // The detached window also receives a display label over IPC. Only split
-  // modifier symbols, so a custom key like F12 or Space stays on a single cap.
-  static final _macKeys = RegExp(r'[⌃⌥⇧⌘]|[^⌃⌥⇧⌘]+');
-
   Widget _macCard(BuildContext context, Widget icon, String before, String after) {
     final text = context.or.text.body.copyWith(
       fontSize: 13,
@@ -306,54 +306,13 @@ class PointerLockBanner extends StatelessWidget {
                 Text(before, style: text),
                 Padding(
                   padding: const EdgeInsets.only(left: 9, right: 7),
-                  child: Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: 3,
-                    runSpacing: 3,
-                    children: [
-                      for (final match in _macKeys.allMatches(shortcut))
-                        _keyCap(match[0]!, text),
-                    ],
-                  ),
+                  child: ORKeyCaps.mac(shortcut, color: Colors.white),
                 ),
                 Text(after, style: text),
               ],
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _keyCap(String label, TextStyle text) {
-    return Container(
-      constraints: const BoxConstraints(minWidth: 23, minHeight: 22),
-      padding: const EdgeInsets.symmetric(horizontal: 3),
-      decoration: BoxDecoration(
-        color: const Color(0x18FFFFFF),
-        border: Border.all(color: const Color(0x55FFFFFF), width: .6),
-        borderRadius: BorderRadius.circular(5),
-      ),
-      child: Center(
-        widthFactor: 1,
-        heightFactor: 1,
-        child: Text(
-          label,
-          semanticsLabel: switch (label) {
-            '⌃' => 'Control',
-            '⌥' => 'Option',
-            '⇧' => 'Shift',
-            '⌘' => 'Command',
-            '↩' => 'Return',
-            _ => null,
-          },
-          style: text.copyWith(
-            // Apple Symbols draws Return much smaller than the modifiers.
-            fontFamily: label == '↩' ? 'Lucida Grande' : null,
-            fontSize: 15,
-            height: 1.08,
-          ),
-        ),
       ),
     );
   }

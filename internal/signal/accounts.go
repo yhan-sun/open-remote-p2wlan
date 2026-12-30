@@ -12,8 +12,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -168,6 +166,7 @@ func (b *broker) accountCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := b.requestIP(r)
+	rateIP := normalizeRateIP(ip)
 	if !b.admit("credentials", ip) {
 		accountError(w, 429, "尝试次数过多，请稍后再试")
 		return
@@ -180,14 +179,13 @@ func (b *broker) accountCredentials(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 400, "设备信息无效")
 		return
 	}
-	select {
-	case b.passwordChecks <- struct{}{}:
-		defer func() { <-b.passwordChecks }()
-	default:
-		accountError(w, 429, "账号服务正忙，请稍后再试")
-		return
-	}
 	if r.URL.Path == "/api/accounts/register" {
+		releaseSlot, ok := b.acquirePasswordCheck()
+		if !ok {
+			accountError(w, 429, "账号服务正忙，请稍后再试")
+			return
+		}
+		defer releaseSlot()
 		user := canonicalUser(input.User)
 		if err := validateNewAccount(user, input.Password); err != nil {
 			accountError(w, 400, err.Error())
@@ -216,6 +214,7 @@ func (b *broker) accountCredentials(w http.ResponseWriter, r *http.Request) {
 			createAccountError(w, err)
 			return
 		}
+		b.authGuard.clearAccount(user)
 		b.config.Accounts.audit(AuditEvent{Type: "register", User: user, IP: b.clientIP(r)})
 		session, err := b.config.Accounts.createSessionFrom(user, input.Device, version, b.clientIP(r), sessionBasic)
 		if err != nil {
@@ -233,8 +232,57 @@ func (b *broker) accountCredentials(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 400, "请求格式无效")
 		return
 	}
-	result, err := b.config.Accounts.login(input, b.clientIP(r))
+	now := b.authGuard.nowTime()
+	if b.authGuard.ipBlocked(rateIP, now) {
+		accountError(w, 429, "尝试次数过多，请稍后再试")
+		return
+	}
+	user := canonicalUser(input.User)
+	if !validEmail(user) || len(input.Password) > 256 {
+		loginError(w, errBadCredentials)
+		return
+	}
+	releaseUser, ok := b.authGuard.tryBeginUserCheck(user)
+	if !ok {
+		accountError(w, 429, "账号服务正忙，请稍后再试")
+		return
+	}
+	defer releaseUser()
+
+	clientIP := b.clientIP(r)
+	if b.config.Accounts.accountActive(user) {
+		if locked := b.config.Accounts.checkLocked(user, now); locked != nil {
+			b.config.Accounts.audit(AuditEvent{Type: "login_failed", User: user, IP: clientIP, Detail: "locked"})
+			loginError(w, locked)
+			return
+		}
+	} else if locked := b.authGuard.phantomLocked(rateIP, user, now); locked != nil {
+		loginError(w, locked)
+		return
+	}
+
+	releaseSlot, ok := b.acquireLoginCheck()
+	if !ok {
+		accountError(w, 429, "账号服务正忙，请稍后再试")
+		return
+	}
+	defer releaseSlot()
+
+	result, err := b.config.Accounts.login(input, clientIP)
 	if err != nil {
+		var locked lockedError
+		switch {
+		case errors.Is(err, errBadCredentials):
+			b.authGuard.recordIPFailure(rateIP, now)
+			if !b.config.Accounts.accountActive(user) {
+				if phantom := b.authGuard.recordPhantomFailure(rateIP, user, now); phantom != nil {
+					err = phantom
+				}
+			}
+		case errors.As(err, &locked) && locked.triggered:
+			b.authGuard.recordIPFailure(rateIP, now)
+			b.notifyLockAlert(user, clientIP, err)
+		}
 		loginError(w, err)
 		return
 	}
@@ -245,6 +293,7 @@ func (b *broker) accountCredentials(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	b.notifyLoginAlert(result.Session.User, clientIP, "密码", input.Device, result.BoundNewDevice, false)
 	if input.Device != nil {
 		b.devicesChanged(result.Session.User)
 	}
@@ -290,7 +339,13 @@ func (b *broker) loginTwoFactor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := b.requestIP(r)
+	rateIP := normalizeRateIP(ip)
 	if !b.admit("credentials", ip) {
+		accountError(w, 429, "尝试次数过多，请稍后再试")
+		return
+	}
+	now := b.authGuard.nowTime()
+	if b.authGuard.ipBlocked(rateIP, now) {
 		accountError(w, 429, "尝试次数过多，请稍后再试")
 		return
 	}
@@ -301,15 +356,28 @@ func (b *broker) loginTwoFactor(w http.ResponseWriter, r *http.Request) {
 	if !decodeAccountJSON(w, r, &input) {
 		return
 	}
-	session, ticket, err := b.config.Accounts.completeTwoFactor(input.Ticket, input.Code, b.clientIP(r))
+	clientIP := b.clientIP(r)
+	res, err := b.config.Accounts.completeTwoFactor(input.Ticket, input.Code, clientIP)
 	if err != nil {
+		var locked lockedError
+		if errors.Is(err, errTwoFactorCode) || (errors.As(err, &locked) && locked.triggered) {
+			b.authGuard.recordIPFailure(rateIP, now)
+		}
+		if res.ticket != nil {
+			b.notifyLockAlert(res.ticket.user, clientIP, err)
+		}
 		loginError(w, err)
 		return
 	}
-	if ticket.device != nil {
-		b.devicesChanged(session.User)
+	method := "密码 + 验证码"
+	if res.usedRecovery {
+		method = "密码 + 恢复码"
 	}
-	writeJSON(w, 200, session)
+	b.notifyLoginAlert(res.session.User, clientIP, method, res.ticket.device, res.boundNewDevice, res.usedRecovery)
+	if res.ticket.device != nil {
+		b.devicesChanged(res.session.User)
+	}
+	writeJSON(w, 200, res.session)
 }
 
 func twoFactorError(w http.ResponseWriter, err error) {
@@ -374,12 +442,15 @@ func (b *broker) enableTwoFactor(w http.ResponseWriter, r *http.Request) {
 	if !decodeAccountJSON(w, r, &input) {
 		return
 	}
-	codes, session, err := b.config.Accounts.enableTwoFactor(id, input.Code, b.clientIP(r))
+	clientIP := b.clientIP(r)
+	codes, session, err := b.config.Accounts.enableTwoFactor(id, input.Code, clientIP)
 	if err != nil {
+		b.notifyLockAlert(id.User, clientIP, err)
 		twoFactorError(w, err)
 		return
 	}
 	b.endOtherSessions(id.User, session.Token)
+	b.sendSecurityAlert(SecurityAlert{Kind: alertKind2FAEnabled, User: id.User, IP: clientIP})
 	writeJSON(w, 200, map[string]any{"recoveryCodes": codes, "session": session})
 }
 
@@ -423,17 +494,19 @@ func (b *broker) disableTwoFactor(w http.ResponseWriter, r *http.Request) {
 	if !decodeAccountJSON(w, r, &input) {
 		return
 	}
-	select {
-	case b.passwordChecks <- struct{}{}:
-		defer func() { <-b.passwordChecks }()
-	default:
+	releaseSlot, ok := b.acquirePasswordCheck()
+	if !ok {
 		accountError(w, 429, "账号服务正忙，请稍后再试")
 		return
 	}
-	if err := b.config.Accounts.disableTwoFactor(id.User, input.Password, input.Code, b.clientIP(r)); err != nil {
+	defer releaseSlot()
+	clientIP := b.clientIP(r)
+	if err := b.config.Accounts.disableTwoFactor(id.User, input.Password, input.Code, clientIP); err != nil {
+		b.notifyLockAlert(id.User, clientIP, err)
 		twoFactorError(w, err)
 		return
 	}
+	b.sendSecurityAlert(SecurityAlert{Kind: alertKind2FADisabled, User: id.User, IP: clientIP})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -455,11 +528,14 @@ func (b *broker) regenerateRecoveryCodes(w http.ResponseWriter, r *http.Request)
 	if !decodeAccountJSON(w, r, &input) {
 		return
 	}
-	codes, err := b.config.Accounts.regenerateRecoveryCodes(id.User, input.Code, b.clientIP(r))
+	clientIP := b.clientIP(r)
+	codes, err := b.config.Accounts.regenerateRecoveryCodes(id.User, input.Code, clientIP)
 	if err != nil {
+		b.notifyLockAlert(id.User, clientIP, err)
 		twoFactorError(w, err)
 		return
 	}
+	b.sendSecurityAlert(SecurityAlert{Kind: alertKind2FARecovery, User: id.User, IP: clientIP})
 	writeJSON(w, 200, map[string]any{"recoveryCodes": codes})
 }
 
@@ -525,7 +601,7 @@ func (b *broker) accountDevices(w http.ResponseWriter, r *http.Request) {
 			devices[i].Name, devices[i].Renamed, devices[i].AssistID = name, renamed, assistID
 			devices[i].Details = details
 			devices[i].Online = true
-			devices[i].FilesOnline = files != nil && files.device.Accepts
+			devices[i].FilesOnline = (files != nil && files.device.Accepts) || (presence != nil && presence.wakeFiles)
 			devices[i].DisplayReady = presence != nil && presence.displayReady && presence.displayHost == nil
 			devices[i].Accepts = host != nil && host.device.Accepts || host == nil && presence.awaitingHost()
 			devices[i].Tools = presence != nil && presence.device.Tools && devices[i].Accepts
@@ -771,16 +847,16 @@ func (b *broker) removeAccountDevice(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 400, "设备 ID 无效")
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	err := b.config.Accounts.removeDevice(id.User, device)
 	if err == nil {
+		b.mu.Lock()
 		for _, live := range b.devices {
 			if live.owner.User == id.User && (live.device.ID == device || live.owner.Device == device) {
 				live.stopPresence()
 			}
 		}
 		b.devicesChangedLocked(id.User)
+		b.mu.Unlock()
 		b.config.Accounts.audit(AuditEvent{Type: "device_remove", User: id.User, IP: b.clientIP(r), Device: device})
 	}
 	switch {
@@ -799,7 +875,7 @@ func (b *broker) logout(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 401, "登录已失效")
 		return
 	}
-	if err := os.Remove(filepath.Join(b.config.Accounts.directory, "sessions", id.key+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := b.config.Accounts.removeSession(id.key); err != nil {
 		accountError(w, 503, "无法退出")
 		return
 	}

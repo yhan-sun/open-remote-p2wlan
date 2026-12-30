@@ -9,14 +9,6 @@ import CoreGraphics
 import Foundation
 import IOKit.pwr_mgt
 
-/// Marks the input the host injects for the viewer, so the privacy
-/// screen's event tap can tell it from the local keyboard and mouse.
-enum InjectedInput {
-  static let marker: Int64 = 0x4F52_4952  // "ORIR"
-
-  static func mark(_ event: CGEvent?) { event?.setIntegerValueField(.eventSourceUserData, value: marker) }
-}
-
 /// 防窥模式 on this Mac while it is controlled: the local screens go black
 /// (or show a frosted veil) and the local keyboard and mouse stop working;
 /// the viewer still sees and controls the real screen.

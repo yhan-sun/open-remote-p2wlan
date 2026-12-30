@@ -32,6 +32,7 @@ class ORTextStyles extends ThemeExtension<ORTextStyles> {
           fontFamily: fontFamily,
           fontFamilyFallback: fontFallback,
           letterSpacing: 0,
+          decoration: TextDecoration.none,
         );
     return ORTextStyles(
       display: s(30, FontWeight.w700, c.textPrimary, h: 1.2),

@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_app/pages/phone_session.dart';
+import 'package:openremote_app/pages/session.dart';
 import 'package:openremote_app/pages/session/remote_models.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -177,9 +178,9 @@ void main() {
     expect(find.text('The host does not allow control from this account'), findsOneWidget);
     expect(find.text('Reconnect on an automatic route'), findsNothing);
 
-    Navigator.of(tester.element(relay)).pop();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Reconnect'));
+    expect(relay, findsNothing, reason: 'a final refusal dismisses the controls');
+    await tester.tap(find.text('Reconnect').hitTestable());
     await tester.pump();
     expect(starts, hasLength(7));
     expect(starts.last, containsPair('relayOnly', true));
@@ -343,6 +344,108 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
     expect(starts, hasLength(id));
     expect(screenshots, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('relay-policy refusal offers automatic route fallback on mobile and desktop', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    const remote = MethodChannel('openremote_native/remote');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final starts = <Map<Object?, Object?>>[];
+    messenger.setMockMethodCallHandler(remote, (call) async {
+      if (call.method == 'viewerStart') {
+        starts.add(call.arguments as Map<Object?, Object?>);
+        return {'id': 'fallback-${starts.length}', 'textureId': starts.length};
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(remote, null));
+
+    Future<void> emit(int viewer, Map<String, Object?> value) async {
+      await messenger.handlePlatformMessage(
+        remote.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('viewerEvent', {'id': 'fallback-$viewer', 'event': value}),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    const relayTarget = RemoteTarget(
+      server: 'https://remote.example.com',
+      token: 'account-token',
+      source: 'local',
+      target: 'pc',
+      relayOnly: true,
+      platform: 'windows',
+    );
+
+    // Mobile: policy refusal ("当前账号不允许使用中继") offers automatic route.
+    tester.view.physicalSize = const Size(375, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ORTheme.build(brightness: Brightness.dark),
+        home: const PhoneSessionPage(
+          deviceName: 'Remote PC',
+          remote: relayTarget,
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(starts, hasLength(1));
+    expect(starts.last, containsPair('relayOnly', true));
+    await emit(1, {
+      'kind': 'error',
+      'error': '当前账号不允许使用中继',
+      'errorCode': 'relay_disabled',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Relay is not allowed for this account'), findsOneWidget);
+    await tester.tap(find.text('Reconnect on an automatic route'));
+    await tester.pump();
+    expect(starts, hasLength(2));
+    expect(starts.last.containsKey('relayOnly'), isFalse);
+
+    // Desktop: missing TURN offers automatic route and clears relayOnly.
+    starts.clear();
+    tester.view.physicalSize = const Size(1280, 800);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ORTheme.build(brightness: Brightness.dark),
+        home: const Scaffold(
+          body: SessionPreviewPage(
+            deviceName: 'Remote PC',
+            remote: relayTarget,
+            connecting: true,
+            menuOpen: false,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(starts, hasLength(1));
+    expect(starts.last, containsPair('relayOnly', true));
+    await emit(1, {
+      'kind': 'error',
+      'error': '服务器未配置可用的 TURN 中转',
+      'errorCode': 'relay_disabled',
+    });
+    await tester.pumpAndSettle();
+    expect(
+      find.text('The server has no relay. Turn off "Always use relay" and try again'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Reconnect on an automatic route'));
+    await tester.pump();
+    await tester.pump();
+    expect(starts, hasLength(2));
+    expect(starts.last.containsKey('relayOnly'), isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

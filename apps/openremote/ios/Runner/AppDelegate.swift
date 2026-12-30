@@ -106,6 +106,8 @@ import UniformTypeIdentifiers
         }
         self.showShare(url, from: host, temporary: false)
         result(nil)
+      case "hasMicrophonePermission":
+        result(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
       case "requestMicrophone":
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
           DispatchQueue.main.async { result(granted) }

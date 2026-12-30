@@ -787,6 +787,8 @@ func (s *hostSession) reportStreamHealth() {
 				sample.PathStats["rtxDropped"] = q.stats.RTXDropped
 				sample.PathStats["keySent"] = q.stats.KeySent
 				sample.PathStats["gopCuts"] = q.stats.GOPCuts
+				sample.PathStats["fecBytes"] = int(q.fecBytes)
+				sample.PathStats["fecSkipped"] = int(q.fecSkipped)
 				q.mu.Unlock()
 			}
 			pacer.mu.Lock()

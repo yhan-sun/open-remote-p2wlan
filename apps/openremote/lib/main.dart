@@ -37,6 +37,7 @@ import 'second_display.dart';
 import 'lan_ui.dart';
 import 'state.dart';
 import 'strings.dart';
+import 'windows_preferences_store.dart';
 
 @pragma('vm:entry-point')
 void detachedToolbarMain() {
@@ -51,6 +52,7 @@ Future<void> main(List<String> args) async {
   final child = ProcessSessionWindows.supported &&
       args.firstOrNull == ProcessSessionWindows.launchArgument;
   AppLogger.start(secondaryWindow: child);
+  installWindowsPreferencesStore();
   if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }

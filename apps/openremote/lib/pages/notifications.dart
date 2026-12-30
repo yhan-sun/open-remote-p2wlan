@@ -6,13 +6,13 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
-import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_client/openremote_client.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../dialogs/release_notes_markdown.dart';
 import '../state.dart';
 import '../strings.dart';
 
@@ -624,10 +624,20 @@ class _NotificationDetailView extends StatelessWidget {
   final ServerNotification item;
   final String formattedTime;
 
+  Future<void> _openUri(Uri uri) async {
+    if (uri.scheme != 'https' && uri.scheme != 'http') return;
+    try {
+      if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    } catch (_) {
+      // Fall back to clipboard when no browser is available.
+    }
+    await Clipboard.setData(ClipboardData(text: uri.toString()));
+  }
+
   Future<void> _openUrl(String raw) async {
     final uri = Uri.tryParse(raw);
-    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) return;
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (uri == null) return;
+    await _openUri(uri);
   }
 
   @override
@@ -696,7 +706,15 @@ class _NotificationDetailView extends StatelessWidget {
                     const SizedBox(height: ORSpace.lg),
                     const ORDivider(),
                     const SizedBox(height: ORSpace.lg),
-                    _LinkedBodyText(text: item.body, onTapUrl: (url) => unawaited(_openUrl(url))),
+                    ReleaseNotesMarkdown(
+                      data: item.body,
+                      allowHttpLinks: true,
+                      style: t.body.copyWith(
+                        color: c.textPrimary,
+                        height: 1.75,
+                      ),
+                      onTapLink: (uri) => unawaited(_openUri(uri)),
+                    ),
                     if (parsedUrl != null && item.url.isNotEmpty) ...[
                       const SizedBox(height: ORSpace.xl),
                       if (compact)
@@ -783,79 +801,6 @@ class _NotificationDetailView extends StatelessWidget {
           ),
         );
       },
-    );
-  }
-}
-
-/// Renders plain text while automatically turning `[label](https://...)` and
-/// bare `https://...` / `http://...` URLs into clickable accented links.
-class _LinkedBodyText extends StatefulWidget {
-  const _LinkedBodyText({required this.text, required this.onTapUrl});
-
-  final String text;
-  final ValueChanged<String> onTapUrl;
-
-  @override
-  State<_LinkedBodyText> createState() => _LinkedBodyTextState();
-}
-
-class _LinkedBodyTextState extends State<_LinkedBodyText> {
-  static final _linkPattern = RegExp(
-    r'\[([^\]]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>)\]]+)',
-  );
-  final List<TapGestureRecognizer> _recognizers = [];
-
-  @override
-  void dispose() {
-    for (final r in _recognizers) {
-      r.dispose();
-    }
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    for (final r in _recognizers) {
-      r.dispose();
-    }
-    _recognizers.clear();
-
-    final c = context.or.colors;
-    final baseStyle = context.or.text.body.copyWith(
-      color: c.textPrimary,
-      height: 1.75,
-    );
-    final linkStyle = baseStyle.copyWith(
-      color: c.accent,
-      decoration: TextDecoration.underline,
-      decorationColor: c.accent,
-    );
-
-    final spans = <InlineSpan>[];
-    var cursor = 0;
-    for (final match in _linkPattern.allMatches(widget.text)) {
-      if (match.start > cursor) {
-        spans.add(TextSpan(text: widget.text.substring(cursor, match.start)));
-      }
-      final mdLabel = match.group(1);
-      final mdUrl = match.group(2);
-      final bareUrl = match.group(3);
-      final label = mdLabel ?? bareUrl!;
-      final url = mdUrl ?? bareUrl!;
-      final recognizer = TapGestureRecognizer()
-        ..onTap = () => widget.onTapUrl(url);
-      _recognizers.add(recognizer);
-      spans.add(
-        TextSpan(text: label, style: linkStyle, recognizer: recognizer),
-      );
-      cursor = match.end;
-    }
-    if (cursor < widget.text.length) {
-      spans.add(TextSpan(text: widget.text.substring(cursor)));
-    }
-
-    return SelectableText.rich(
-      TextSpan(style: baseStyle, children: spans),
     );
   }
 }

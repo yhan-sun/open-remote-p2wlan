@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/pion/transport/v5"
-	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -24,19 +23,16 @@ import (
 const initialDirectWindow = 300 * time.Millisecond
 
 type initialNet struct {
-	*stdnet.Net
+	*platformNet
 	until time.Time
 }
 
 func initialNetwork(se *webrtc.SettingEngine, direct bool) {
-	n, err := stdnet.NewNet()
-	if err != nil {
-		return
-	}
-	paths := &initialNet{Net: n}
+	n := newPlatformNet()
+	paths := &initialNet{platformNet: n}
 	// On cellular-only Android there is no Wi-Fi fast path. Keep TURN
-	// immediately available. Interface enumeration uses the same Android
-	// provider as Pion rather than net.InterfaceAddrs (restricted netlink).
+	// immediately available. Interface enumeration uses the platform
+	// provider (or anet fallback) rather than net.InterfaceAddrs (restricted netlink).
 	if direct && runtime.GOOS == "android" {
 		direct = false
 		if list, err := n.Interfaces(); err == nil {
@@ -66,13 +62,9 @@ func (n *initialNet) Interfaces() ([]*transport.Interface, error) {
 	// acquire a different address between initial gathering and ICE restart.
 	// Do not mutate a shared slice while parallel gatherers are using it.
 	if runtime.GOOS == "android" && time.Now().After(n.until) {
-		current, err := stdnet.NewNet()
-		if err != nil {
-			return nil, err
-		}
-		return current.Interfaces()
+		return SystemInterfaces()
 	}
-	return n.Net.Interfaces()
+	return n.platformNet.Interfaces()
 }
 func (n *initialNet) waitForDirect() {
 	if left := time.Until(n.until); left > 0 {
@@ -106,7 +98,7 @@ func sizeICEUDPConn(c interface {
 }
 
 func (n *initialNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
-	c, err := n.Net.ListenUDP(network, addr)
+	c, err := n.platformNet.ListenUDP(network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +108,7 @@ func (n *initialNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDP
 
 func (n *initialNet) ListenPacket(network, address string) (net.PacketConn, error) {
 	n.waitForDirect()
-	pc, err := n.Net.ListenPacket(network, address)
+	pc, err := n.platformNet.ListenPacket(network, address)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +119,7 @@ func (n *initialNet) ListenPacket(network, address string) (net.PacketConn, erro
 }
 func (n *initialNet) DialTCP(network string, local, remote *net.TCPAddr) (transport.TCPConn, error) {
 	n.waitForDirect()
-	c, err := n.Net.DialTCP(network, local, remote)
+	c, err := n.platformNet.DialTCP(network, local, remote)
 	if err != nil {
 		return nil, err
 	}

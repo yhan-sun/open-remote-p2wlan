@@ -367,11 +367,18 @@ abstract final class VirtualDeviceCatalog {
 
   /// Auto-detects the local controller display's physical size, aspect ratio,
   /// and (when unambiguous) matching catalog device model.
+  ///
+  /// When [obstructionInsets] is non-zero (logical points reserved for camera
+  /// cutouts / Dynamic Island when "Avoid screen cutouts" is enabled), the
+  /// returned [LocalControllerDisplay.physicalPixels] and aspect ratios reflect
+  /// the obstruction-free viewport while [LocalControllerDisplay.matchedModel]
+  /// still matches against the full physical panel dimensions.
   static LocalControllerDisplay detect({
     required Size logicalSize,
     required double devicePixelRatio,
     required TargetPlatform platform,
     Size? physicalScreenPixels,
+    EdgeInsets obstructionInsets = EdgeInsets.zero,
   }) {
     final dpr = devicePixelRatio.isFinite && devicePixelRatio > 0
         ? devicePixelRatio
@@ -386,9 +393,26 @@ abstract final class VirtualDeviceCatalog {
             (logicalSize.width * dpr).roundToDouble(),
             (logicalSize.height * dpr).roundToDouble(),
           );
-    final safePixels = rawPixels.width >= 320 && rawPixels.height >= 240
+    final panelPixels = rawPixels.width >= 320 && rawPixels.height >= 240
         ? rawPixels
         : const Size(1920, 1080);
+    final insetWidthPx = (obstructionInsets.horizontal * dpr).roundToDouble();
+    final insetHeightPx = (obstructionInsets.vertical * dpr).roundToDouble();
+    final usablePixels = Size(
+      math.max(0.0, panelPixels.width - insetWidthPx),
+      math.max(0.0, panelPixels.height - insetHeightPx),
+    );
+    final safePixels = usablePixels.width >= 320 && usablePixels.height >= 240
+        ? usablePixels
+        : panelPixels;
+    final usableLogical = Size(
+      math.max(0.0, logicalSize.width - obstructionInsets.horizontal),
+      math.max(0.0, logicalSize.height - obstructionInsets.vertical),
+    );
+    final effectiveLogical =
+        usableLogical.width > 0 && usableLogical.height > 0
+        ? usableLogical
+        : logicalSize;
     final isMobilePlatform =
         platform == TargetPlatform.iOS || platform == TargetPlatform.android;
     final shortestLogical = math.min(logicalSize.width, logicalSize.height);
@@ -399,8 +423,8 @@ abstract final class VirtualDeviceCatalog {
 
     VirtualDeviceModel? matched;
     if (isMobilePlatform) {
-      final pw = math.min(safePixels.width.round(), safePixels.height.round());
-      final ph = math.max(safePixels.width.round(), safePixels.height.round());
+      final pw = math.min(panelPixels.width.round(), panelPixels.height.round());
+      final ph = math.max(panelPixels.width.round(), panelPixels.height.round());
       final expectedKind = isTablet
           ? VirtualDeviceKind.tablet
           : VirtualDeviceKind.phone;
@@ -416,7 +440,7 @@ abstract final class VirtualDeviceCatalog {
     }
     return LocalControllerDisplay(
       physicalPixels: safePixels,
-      logicalSize: logicalSize,
+      logicalSize: effectiveLogical,
       devicePixelRatio: dpr,
       aspect: aspect,
       isTouch: isMobilePlatform,
@@ -665,10 +689,10 @@ class VirtualResolutionPlan {
     final minL = mac2x ? _minMac2xLong : _min1xLong;
     final candidates = <Size>[];
 
-    bool valid(Size s) {
+    bool valid(Size s, {bool allowOdd = false}) {
       final w = s.width.round();
       final h = s.height.round();
-      if (w.isOdd || h.isOdd) return false;
+      if ((!allowOdd || mac2x) && (w.isOdd || h.isOdd)) return false;
       final shortSide = math.min(w, h);
       final longSide = math.max(w, h);
       return shortSide >= minS &&
@@ -680,6 +704,7 @@ class VirtualResolutionPlan {
     for (final s in _standardSizesFor(aspect)) {
       if (valid(s)) candidates.add(s);
     }
+    final hasStandardSizes = candidates.isNotEmpty;
 
     if (candidates.isEmpty) {
       // Compute the valid short-side range for arbitrary/custom ratios.
@@ -734,26 +759,56 @@ class VirtualResolutionPlan {
       final r = aspect.ratio;
       final fitW = math.min(targetPixels.width, targetPixels.height * r);
       final fitH = fitW / r;
-      final evenFit = Size(_even(fitW).toDouble(), _even(fitH).toDouble());
-      fitPixels = evenFit;
-      if (valid(evenFit)) {
-        // Insert exact 1:1 fitted tier unless an existing tier is already within 2.5%.
-        final closeExisting = candidates.any(
-          (c) => (c.width - evenFit.width).abs() / evenFit.width <= 0.025,
-        );
-        if (!closeExisting) {
-          // Drop any non-exact neighbor crowding within 4% of the sharpest tier.
-          candidates.removeWhere(
-            (c) => (c.width - evenFit.width).abs() / evenFit.width <= 0.04,
+      final rawFit = Size(fitW.roundToDouble(), fitH.roundToDouble());
+      final useRawOdd =
+          isWindowsHost &&
+          (rawFit.width.round().isOdd || rawFit.height.round().isOdd) &&
+          isWindowsZeroReloadSize(rawFit, advertisedModes: advertisedModes);
+      final targetFit = useRawOdd
+          ? rawFit
+          : Size(_even(fitW).toDouble(), _even(fitH).toDouble());
+      fitPixels = targetFit;
+      final crossOrientationTiny =
+          aspect.isPortrait != (targetPixels.height > targetPixels.width) &&
+          math.min(targetFit.width, targetFit.height) < 720;
+      if (!crossOrientationTiny && valid(targetFit, allowOdd: useRawOdd)) {
+        if (hasStandardSizes) {
+          // Insert exact 1:1 fitted tier unless a standard tier is already within 2.5%.
+          final closeExisting = candidates.any(
+            (c) => (c.width - targetFit.width).abs() / targetFit.width <= 0.025,
           );
-          candidates.add(evenFit);
+          if (!closeExisting) {
+            // Drop any non-exact neighbor crowding within 4% of the sharpest tier.
+            candidates.removeWhere(
+              (c) => (c.width - targetFit.width).abs() / targetFit.width <= 0.04,
+            );
+            candidates.add(targetFit);
+          }
+        } else {
+          // Synthetic anchorShorts tiers must never displace the exact
+          // controller/device resolution (e.g. 1206x2622 over 1200x2608).
+          candidates.removeWhere(
+            (c) => (c.width - targetFit.width).abs() / targetFit.width <= 0.05,
+          );
+          candidates.add(targetFit);
         }
       }
     }
 
     // Keep host modes selectable even when they are outside the preset tiers.
+    final allowOddAdvertised = isWindowsHost && !mac2x;
     for (final size in advertisedModes) {
-      if (size.isFinite && valid(size) && aspect.matchesRatio(size.aspectRatio, tolerance: 0.005)) {
+      if (size.isFinite &&
+          valid(size, allowOdd: allowOddAdvertised) &&
+          aspect.matchesRatio(size.aspectRatio, tolerance: 0.005)) {
+        if (!hasStandardSizes) {
+          candidates.removeWhere(
+            (c) =>
+                c != fitPixels &&
+                c != size &&
+                (c.width - size.width).abs() / size.width <= 0.03,
+          );
+        }
         candidates.add(size);
       }
     }

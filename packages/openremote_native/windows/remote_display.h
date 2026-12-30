@@ -179,17 +179,22 @@ struct Configuration {
   std::vector<DISPLAYCONFIG_MODE_INFO> modes;
 };
 
-inline Configuration Query(UINT32 flags, bool* succeeded = nullptr) {
+inline Configuration Query(UINT32 flags, bool* succeeded = nullptr, LONG* error = nullptr) {
   if (succeeded) *succeeded = false;
   // The path count can change between calls when a monitor arrives.
   for (int attempt = 0; attempt < 3; ++attempt) {
     UINT32 paths = 0, modes = 0;
-    if (::GetDisplayConfigBufferSizes(flags, &paths, &modes) != ERROR_SUCCESS) break;
+    const LONG size_result = ::GetDisplayConfigBufferSizes(flags, &paths, &modes);
+    if (size_result != ERROR_SUCCESS) {
+      if (error) *error = size_result;
+      break;
+    }
     Configuration config;
     const LONG result = ReadDisplayConfig(paths, modes, config.paths, config.modes,
         [flags](auto* np, auto* p, auto* nm, auto* m) {
           return ::QueryDisplayConfig(flags, np, p, nm, m, nullptr);
         });
+    if (error) *error = result;
     if (result == ERROR_INSUFFICIENT_BUFFER) continue;
     if (result != ERROR_SUCCESS) break;
     if (succeeded) *succeeded = true;
@@ -408,6 +413,7 @@ inline bool AnyPhysicalScreen() { return PreferredPhysicalScreen().has_value(); 
 bool SaveDesktop();
 bool RecoverDesktop(const std::function<bool()>& close_managed);
 int Capacity();
+bool PreloadOnNextConnection(const Screen& screen, int width, int height);
 std::optional<Screen> OpenScreen(int width, int height, bool provision_headless = false,
                                  std::string* error = nullptr);
 bool CloseScreen(const std::wstring& device);

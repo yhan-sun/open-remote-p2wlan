@@ -75,12 +75,16 @@ type broker struct {
 	mu             sync.Mutex
 	rooms          map[string]*room
 	attempts       map[string]map[string]int
+	attemptMeta    map[string]map[string]int64
+	attemptSeq     int64
 	nextWindow     time.Time
 	connections    chan struct{}
 	devices        map[string]*liveDevice
 	takeovers      map[string]takeoverLease
 	watchers       map[*watcher]struct{}
+	loginChecks    chan struct{}
 	passwordChecks chan struct{}
+	authGuard      authGuard
 	qrMu           sync.Mutex
 	qrRequests     map[string]*qrRequest
 	captchas       *captchaStore
@@ -88,6 +92,7 @@ type broker struct {
 	inviteCodes    *emailCodeStore
 	resetCodes     *emailCodeStore
 	resetMailSlots chan struct{}
+	alerts         securityAlertGate
 	toolJobs       map[string]*toolJob
 	toolTunnels    map[string]*toolTunnel
 	toolStreams    map[string]*toolStream
@@ -140,7 +145,7 @@ type peer struct {
 	sourceIP string
 	shares   []string // what this connection counts against; see broker.claim
 	ws       *websocket.Conn
-	in       chan Message
+	in       chan *Message
 	done     chan struct{}
 }
 
@@ -158,7 +163,7 @@ func newServer(config ServerConfig) (http.Handler, *broker) {
 	b := &broker{
 		config: config, rooms: make(map[string]*room), attempts: make(map[string]map[string]int),
 		connections: make(chan struct{}, config.MaxConnections), devices: make(map[string]*liveDevice), takeovers: make(map[string]takeoverLease), watchers: make(map[*watcher]struct{}),
-		passwordChecks: make(chan struct{}, 4), qrRequests: make(map[string]*qrRequest),
+		loginChecks: make(chan struct{}, 2), passwordChecks: make(chan struct{}, 2), qrRequests: make(map[string]*qrRequest),
 		captchas: newCaptchaStore(), emailCodes: newEmailCodeStore(), inviteCodes: newEmailCodeStore(),
 		resetCodes: newEmailCodeStore(), resetMailSlots: make(chan struct{}, 8),
 		toolJobs: make(map[string]*toolJob), toolTunnels: make(map[string]*toolTunnel),
@@ -275,7 +280,7 @@ func newServer(config ServerConfig) (http.Handler, *broker) {
 		if config.FlutterWebDirectory != "" && !strings.HasPrefix(r.URL.Path, "/authorize") && !strings.HasPrefix(r.URL.Path, "/admin") {
 			// Flutter's local CanvasKit needs Wasm compilation and its renderer
 			// sets inline styles. The QR approval page keeps the strict policy.
-			csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+			csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 		}
 		w.Header().Set("Content-Security-Policy", csp)
 		mux.ServeHTTP(w, r)
@@ -356,8 +361,9 @@ func (b *broker) upgrade(w http.ResponseWriter, r *http.Request, user string) (*
 	}
 	// Buffer enough incoming messages to absorb a burst of up to 64 initial
 	// trickle ICE candidates (see restartExchange) plus control messages
-	// without readLoop disconnecting the peer on backpressure.
-	p := &peer{sourceIP: b.clientIP(r), in: make(chan Message, 72), done: make(chan struct{})}
+	// without readLoop disconnecting the peer on backpressure. Store pointers
+	// rather than value structs so idle sockets do not reserve 72 * sizeof(Message).
+	p := &peer{sourceIP: b.clientIP(r), in: make(chan *Message, 72), done: make(chan struct{})}
 	release := func() { b.releaseShares(p); <-b.connections }
 	address := addressShare(p.sourceIP)
 	if address != "" && !b.claim(p, address) || user != "" && !b.claimAccount(p, user) {
@@ -380,7 +386,7 @@ func (b *broker) upgrade(w http.ResponseWriter, r *http.Request, user string) (*
 func (p *peer) readLoop(ctx context.Context) {
 	defer close(p.done)
 	for {
-		msg, err := Read(ctx, p.ws)
+		msg, err := readMessage(ctx, p.ws)
 		if err != nil {
 			return
 		}
@@ -414,9 +420,9 @@ func expect(ctx context.Context, from, other *peer, kind string) (Message, error
 	select {
 	case msg := <-from.in:
 		if msg.Kind == kind {
-			return msg, nil
+			return *msg, nil
 		}
-		return msg, errors.New("unexpected message")
+		return *msg, errors.New("unexpected message")
 	case <-from.done:
 	case <-otherClosed:
 	case <-ctx.Done():
@@ -551,6 +557,8 @@ func (b *broker) controller(w http.ResponseWriter, r *http.Request) {
 			if err == errAccountHostUnavailable && (msg.Mode == ModeView || msg.Mode == ModeControl) &&
 				(!request.restart || id.Device != "" && id.Device == request.source) {
 				err = b.awaitHostRegistration(ctx, id, msg.Target, request)
+			} else if err == errFilesWakeNeeded || err == errTerminalWakeNeeded {
+				err = b.wakeAndSelectService(ctx, id, msg.Target, request)
 			}
 		}
 		if err != nil {
@@ -605,7 +613,7 @@ func (b *broker) controller(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		request := joinRequest{restart: msg.ICERestart, viewer: p, mode: msg.Mode, profile: msg.Profile, relayOnly: msg.RelayOnly, source: msg.Source, done: make(chan struct{})}
-		if err := b.selectAssistDevice(id, msg, request); err != nil {
+		if err := b.selectAssistDevice(ctx, id, msg, request); err != nil {
 			code := assistCredentialErrorCode(err)
 			if updateCode := compatibilityErrorCode(err); updateCode != "" {
 				code = updateCode
@@ -656,27 +664,6 @@ func (b *broker) controller(w http.ResponseWriter, r *http.Request) {
 	case <-p.done:
 	case <-ctx.Done():
 	}
-}
-
-func (b *broker) admit(operation, key string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	now := time.Now()
-	if !now.Before(b.nextWindow) {
-		clear(b.attempts)
-		b.nextWindow = now.Add(time.Minute)
-	}
-	bucket := b.attempts[operation]
-	if bucket == nil {
-		bucket = make(map[string]int)
-		b.attempts[operation] = bucket
-	}
-	count, exists := bucket[key]
-	if (!exists && len(bucket) >= 4096) || count >= 60 {
-		return false
-	}
-	bucket[key] = count + 1
-	return true
 }
 
 func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
@@ -952,13 +939,14 @@ func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
 			request.onPaired(approval.Mode, viewer)
 			old.ws.CloseNow()
 		case msg := <-host.in:
-			if msg.Kind == "path-report" {
+			m := *msg
+			if m.Kind == "path-report" {
 				unreachable = nil
-				b.report(request.metrics, msg.PathReport, time.Now())
+				b.report(request.metrics, m.PathReport, time.Now())
 				continue
 			}
-			if msg.Kind == "end" {
-				end = sigproto.EndReason(msg)
+			if m.Kind == "end" {
+				end = sigproto.EndReason(m)
 				if end.ErrorCode != "" {
 					reason = end.ErrorCode
 				}
@@ -966,20 +954,21 @@ func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
 			}
 			// For negotiated mobile sessions the moving endpoint gathers and
 			// offers first, concurrently with the new signaling connection.
-			if approved.Handoff && msg.Kind == "restart-request" && grace != nil {
+			if approved.Handoff && m.Kind == "restart-request" && grace != nil {
 				continue
 			}
-			if !approved.ICERestart || !restarts.forward(active, msg, !approved.Handoff, viewer, validRestart) {
+			if !approved.ICERestart || !restarts.forward(active, m, !approved.Handoff, viewer, validRestart) {
 				if reason != "auth_invalidated" {
 					reason = "host_ice_restart_failed"
 				}
 				return
 			}
 		case msg := <-viewerIn:
-			if msg.Kind == "end" {
+			m := *msg
+			if m.Kind == "end" {
 				return
 			}
-			if !approved.ICERestart || !restarts.forward(active, msg, approved.Handoff, host, validRestart) {
+			if !approved.ICERestart || !restarts.forward(active, m, approved.Handoff, host, validRestart) {
 				if reason != "auth_invalidated" {
 					reason = "viewer_ice_restart_failed"
 				}

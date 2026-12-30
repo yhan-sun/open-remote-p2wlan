@@ -75,6 +75,7 @@ class SessionWindowShell extends StatefulWidget {
     this.onMenuOpenChanged,
     this.onMenuMountedChanged,
     this.onPictureFocusRequested,
+    this.onPointerLockRequested,
     this.fullScreenListenable,
     this.hdrFloatingBallKey,
     this.hdrMicrophoneButtonKey,
@@ -108,6 +109,7 @@ class SessionWindowShell extends StatefulWidget {
   final ValueChanged<bool>? onMenuOpenChanged;
   final ValueChanged<bool>? onMenuMountedChanged;
   final VoidCallback? onPictureFocusRequested;
+  final VoidCallback? onPointerLockRequested;
   final ValueListenable<bool>? fullScreenListenable;
 
   final GlobalKey? hdrFloatingBallKey;
@@ -124,6 +126,7 @@ class SessionWindowShell extends StatefulWidget {
 class SessionWindowShellState extends State<SessionWindowShell> {
   late bool _menuOpen = widget.initialMenuOpen;
   late bool _menuMounted = widget.initialMenuOpen;
+  Timer? _pendingMouseLock;
   Offset? _ball;
   final _selectedDisplayTab = GlobalKey();
   final _statsPicture = GlobalKey();
@@ -152,8 +155,40 @@ class SessionWindowShellState extends State<SessionWindowShell> {
     }
   }
 
+  void _menuMountChanged(bool shown) {
+    if (!mounted || _menuMounted == shown) return;
+    setState(() => _menuMounted = shown);
+    widget.onMenuMountedChanged?.call(shown);
+    if (!shown) _finishMouseSelection();
+  }
+
+  void _cancelMouseSelection() {
+    _pendingMouseLock?.cancel();
+    _pendingMouseLock = null;
+  }
+
+  // The menu animation and a child window's IPC update can finish in either
+  // order. Only the selecting window has a pending request.
+  void _finishMouseSelection() {
+    final request = _pendingMouseLock;
+    if (request == null) return;
+    final shared = widget.client.shared.value;
+    if (!shared.isLive || shared.viewOnly || shared.phase != RemotePhase.streaming) {
+      _cancelMouseSelection();
+      return;
+    }
+    if (_menuOpen || _menuMounted || shared.localCursor) return;
+    // Let the owner remove its menu guard before asking the native window.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || request != _pendingMouseLock) return;
+      _cancelMouseSelection();
+      if (!widget.client.shared.value.localCursor) widget.onPointerLockRequested?.call();
+    });
+  }
+
   void setMenuOpen(bool open) {
     if (_menuOpen == open) return;
+    if (open) _cancelMouseSelection();
     setState(() {
       _menuOpen = open;
       if (open && _fullScreen.value) _scrolledDisplay = null;
@@ -199,10 +234,12 @@ class SessionWindowShellState extends State<SessionWindowShell> {
 
   void _onSharedChanged() {
     _syncProxySecurity();
+    _finishMouseSelection();
   }
 
   void _onFullScreenChanged() {
     if (!mounted) return;
+    _cancelMouseSelection();
     setState(() {
       _menuOpen = false;
       _scrolledDisplay = null;
@@ -237,6 +274,7 @@ class SessionWindowShellState extends State<SessionWindowShell> {
   void didUpdateWidget(covariant SessionWindowShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.client != widget.client) {
+      _cancelMouseSelection();
       oldWidget.client.shared.removeListener(_onSharedChanged);
       oldWidget.client.viewport.removeListener(_onViewportChanged);
       widget.client.shared.addListener(_onSharedChanged);
@@ -257,6 +295,7 @@ class SessionWindowShellState extends State<SessionWindowShell> {
 
   @override
   void dispose() {
+    _cancelMouseSelection();
     widget.client.shared.removeListener(_onSharedChanged);
     widget.client.viewport.removeListener(_onViewportChanged);
     _fullScreen.removeListener(_onFullScreenChanged);
@@ -967,6 +1006,7 @@ class SessionWindowShellState extends State<SessionWindowShell> {
         ORMenuItem(
           label: s.nextScreen,
           icon: Icons.switch_video_outlined,
+          isKeyCombo: true,
           shortcut: shared.nextDisplayShortcut,
           enabled: !shared.displaysBusy,
           onTap: () {
@@ -1027,8 +1067,16 @@ class SessionWindowShellState extends State<SessionWindowShell> {
       onCursor: !shared.isLive || shared.viewOnly
           ? null
           : (local) {
+              _cancelMouseSelection();
+              if (!local &&
+                  (defaultTargetPlatform == TargetPlatform.macOS ||
+                      defaultTargetPlatform == TargetPlatform.windows)) {
+                // A much later mode change must not grab a free pointer.
+                _pendingMouseLock = Timer(const Duration(seconds: 1), _cancelMouseSelection);
+              }
               closeMenu();
               unawaited(widget.client.dispatch(SessionCommand.setLocalCursor(local)));
+              _finishMouseSelection();
             },
       nativeTouch: shared.nativeTouch,
       onNativeTouch: !shared.isLive ||
@@ -1234,6 +1282,14 @@ class SessionWindowShellState extends State<SessionWindowShell> {
                   widget.client.dispatch(SessionCommand.setFps(fps)),
                 );
               },
+              fpsLimit: shared.streamFpsLimit,
+              onFpsLimit: (fps) {
+                closeMenu();
+                unawaited(
+                  widget.client.dispatch(SessionCommand.setStreamFpsLimit(fps)),
+                );
+              },
+
               onResolution: (limit) {
                 closeMenu();
                 unawaited(
@@ -1341,52 +1397,31 @@ class SessionWindowShellState extends State<SessionWindowShell> {
     );
     return Stack(
       children: [
-        if (!full)
-          Positioned(
-            top: 50,
-            right: ORSpace.sm,
-            left: ORSpace.sm,
-            bottom: ORSpace.sm,
-            child: OROpticalReveal(
-              visible: _menuOpen,
-              alignment: alignment,
-              onMountedChanged: (shown) {
-                if (mounted && _menuMounted != shown) {
-                  setState(() => _menuMounted = shown);
-                  widget.onMenuMountedChanged?.call(shown);
-                }
-              },
-              child: panel,
-            ),
-          )
-        else ...[
-          if (_menuOpen)
-            Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => closeMenu(),
-              ),
-            ),
-          Positioned(
-            top: (ball.dy).clamp(
-              ORSpace.sm,
-              (size.height - 520).clamp(ORSpace.sm, double.infinity),
-            ),
-            right: ORSpace.sm,
-            left: ORSpace.sm,
-            bottom: ORSpace.sm,
-            child: OROpticalReveal(
-              visible: _menuOpen,
-              alignment: alignment,
-              onMountedChanged: (shown) {
-                if (mounted && _menuMounted != shown) {
-                  setState(() => _menuMounted = shown);
-                  widget.onMenuMountedChanged?.call(shown);
-                }
-              },
-              child: panel,
+        if (full && _menuOpen)
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => closeMenu(),
             ),
           ),
+        // Keep the same reveal controller when the fullscreen barrier is
+        // inserted or removed, so the menu guard follows the exit animation.
+        Positioned(
+          key: const ValueKey('session-control-center'),
+          top: full
+              ? ball.dy.clamp(ORSpace.sm, (size.height - 520).clamp(ORSpace.sm, double.infinity))
+              : 50,
+          right: ORSpace.sm,
+          left: ORSpace.sm,
+          bottom: ORSpace.sm,
+          child: OROpticalReveal(
+            visible: _menuOpen,
+            alignment: alignment,
+            onMountedChanged: _menuMountChanged,
+            child: panel,
+          ),
+        ),
+        if (full)
           SessionFloatingBall(
             key: widget.hdrFloatingBallKey,
             area: size,
@@ -1396,7 +1431,6 @@ class SessionWindowShellState extends State<SessionWindowShell> {
             onMoved: (p) => setState(() => _ball = p),
             onTap: () => setMenuOpen(!_menuOpen),
           ),
-        ],
       ],
     );
   }

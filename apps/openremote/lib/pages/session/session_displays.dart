@@ -137,7 +137,17 @@ class SessionDisplays extends ChangeNotifier {
     this._preferences,
     this._macHost = false,
     this.onNotice,
+    this.reconnectForSize,
   });
+
+  // Only an explicit resize can start a reconnect. Keep its size in this
+  // session until the new display list arrives, never in saved preferences.
+  final bool Function()? reconnectForSize;
+  ({Size size, int? scale})? _userResize;
+  ({Size size, int? scale})? _resizeAfterReconnect;
+
+  static const _lastScaleKey = 'virtualDisplayLastScale';
+  static const _lastSystemScaleKey = 'virtualDisplayLastSystemScale';
 
   final SessionPreferences? _preferences;
   S Function()? strings;
@@ -152,7 +162,9 @@ class SessionDisplays extends ChangeNotifier {
   String? _reportedCurrent;
   String? _pending;
   bool _pendingAdd = false;
+  int? _pendingAddSystemScale;
   int? _windowsScaleAfterMode;
+  ({String display, int? systemScale, int? windowsScale})? _deferredAdd;
   String? _primaryAfterSelection;
   ({String display, String key, int scale})? _pendingScale;
   ({String display, String key, int scale})? _pendingSystemScale;
@@ -243,12 +255,13 @@ class SessionDisplays extends ChangeNotifier {
       final rates = byPixels.putIfAbsent(current.size, () => {});
       if (current.refreshMilliHz case final rate?) rates.add(rate);
     } else {
+      final portrait = display.size.width < display.size.height;
       byPixels[display.size] = {};
       for (final size in const [
         Size(3840, 2160), Size(2560, 1600), Size(2560, 1440), Size(1920, 1200),
         Size(1920, 1080), Size(1600, 900), Size(1280, 800), Size(1280, 720),
       ]) {
-        byPixels[size] = {};
+        byPixels[portrait ? size.flipped : size] = {};
       }
     }
     return [
@@ -372,6 +385,7 @@ class SessionDisplays extends ChangeNotifier {
       pixels: pixels,
       scalePercent: scalePercent,
       refreshMilliHz: rate,
+      userSelection: true,
     );
     _notifyRateChange(context, current.effectiveRate, rate);
     return true;
@@ -405,11 +419,52 @@ class SessionDisplays extends ChangeNotifier {
     return source?.recommendedScale;
   }
 
+  int _nextVirtualSlot() {
+    var number = 1;
+    while (_virtualLabels.containsValue(number)) {
+      number++;
+    }
+    return number;
+  }
+
+  /// Returns the user's last confirmed scale preference for this host (or
+  /// [display] when editing an existing virtual display), filtered to the
+  /// host's supported scales.
+  int? rememberedVirtualScale([SessionDisplay? display]) {
+    final prefs = _preferences;
+    if (prefs == null || !prefs.hasHost) return null;
+    final supported = supportedVirtualScales(display);
+    if (supported.isEmpty) return null;
+    int? saved;
+    if (display != null) {
+      final slotKey = mac ? _systemScaleKey(display) : _scaleKey(display);
+      saved = slotKey == null ? null : prefs.read<int>(slotKey);
+    }
+    saved ??= prefs.read<int>(mac ? _lastSystemScaleKey : _lastScaleKey);
+    if (saved == null && display == null) {
+      final nextSlot = _nextVirtualSlot();
+      final prefix = mac ? 'virtualDisplaySystemScale' : 'virtualDisplayScale';
+      saved = prefs.read<int>('$prefix.$nextSlot');
+    }
+    return saved != null && supported.contains(saved) ? saved : null;
+  }
+
+  void _rememberScale(SessionDisplay display, int scale, {bool system = false}) {
+    final prefs = _preferences;
+    if (prefs == null || !prefs.hasHost || !display.virtual) return;
+    final key = system ? _systemScaleKey(display) : _scaleKey(display);
+    if (key != null) prefs.write(key, scale);
+    prefs.write(system ? _lastSystemScaleKey : _lastScaleKey, scale);
+  }
+
   Future<void> customResolution(BuildContext context, SessionDisplay display) async {
     final scales = supportedVirtualScales(display);
     final initialScale = mac
-        ? (display.systemScale ?? 100)
-        : (display.scale ?? display.recommendedScale ?? (scales.isNotEmpty ? scales.first : null));
+        ? (display.systemScale ?? rememberedVirtualScale(display) ?? 100)
+        : (display.scale ??
+            rememberedVirtualScale(display) ??
+            display.recommendedScale ??
+            (scales.isNotEmpty ? scales.first : null));
     final result = await showVirtualDisplayDialog(
       context,
       creating: false,
@@ -436,6 +491,7 @@ class SessionDisplays extends ChangeNotifier {
     final result = await showVirtualDisplayDialog(
       context,
       creating: true,
+      initialScalePercent: rememberedVirtualScale(),
       supportedScales: supportedVirtualScales(),
       recommendedScale: recommendedVirtualScale(),
       isWindowsHost: !mac,
@@ -454,6 +510,7 @@ class SessionDisplays extends ChangeNotifier {
     _current = null;
     _reportedCurrent = null;
     _primaryAfterSelection = null;
+    _deferredAdd = null;
     _clearPending();
     _confirming = false;
     _capacity = 0;
@@ -477,8 +534,10 @@ class SessionDisplays extends ChangeNotifier {
 
   void _clearPending() {
     _clearWaitingNotice();
+    _userResize = null;
     _pending = null;
     _pendingAdd = false;
+    _pendingAddSystemScale = null;
     _windowsScaleAfterMode = null;
     _pendingScale = null;
     _pendingSystemScale = null;
@@ -528,7 +587,9 @@ class SessionDisplays extends ChangeNotifier {
     final id = 'ds-${++_sequence}';
     _pending = id;
     _pendingAdd = kind == 'display-add';
+    _pendingAddSystemScale = _pendingAdd ? systemScale : null;
     _windowsScaleAfterMode = windowsScaleAfterMode;
+    _deferredAdd = null;
     if (display != null && scale != null && scaleKey != null) {
       _restoredScales.add(display);
       _pendingScale = (display: display, key: scaleKey, scale: scale);
@@ -604,13 +665,13 @@ class SessionDisplays extends ChangeNotifier {
     );
   }
 
-  /// Applies a ratio/device/scale selection to an existing virtual display
-  /// without disconnecting the session.
+  /// Applies a ratio/device/scale selection to an existing virtual display.
   void applyVirtualSelection(
     SessionDisplay display, {
     required Size pixels,
     int? scalePercent,
     int? refreshMilliHz,
+    bool userSelection = false,
   }) {
     if (busy || active?.id != display.id || !display.canResize) return;
     final rate = refreshMilliHz ?? display.rateFor(pixels);
@@ -629,14 +690,21 @@ class SessionDisplays extends ChangeNotifier {
       final currentPixels = display.currentMode?.size ?? display.size;
       final rateUnchanged = rate == display.effectiveRate;
       if (pixels == currentPixels && rateUnchanged) {
-        if (scalePercent != null && scalePercent != display.scale) {
-          if (display.scales.contains(scalePercent)) {
+        if (scalePercent != null) {
+          if (scalePercent == display.scale) {
+            _rememberScale(display, scalePercent);
+          } else if (display.scales.contains(scalePercent)) {
             configure(display, scale: scalePercent);
           } else {
             onNotice?.call(_strings.virtualScaleUnavailable(scalePercent), null);
           }
         }
         return;
+      }
+      if (userSelection && reconnectForSize != null && _screens.length == 1 &&
+          display.virtual && pixels != currentPixels &&
+          !display.virtualModes.any((mode) => mode.size == pixels)) {
+        _userResize = (size: pixels, scale: scalePercent);
       }
       _request(
         'display-config',
@@ -814,9 +882,39 @@ class SessionDisplays extends ChangeNotifier {
     final key = _modeKey(display);
     _restoredModes.add(display.id);
     if (!display.currentMode!.matches(mode.size, rate)) {
+      // Changing resolution on Windows can reset DPI to the new mode's
+      // recommended scale; re-check the saved scale after the mode confirms.
+      if (!mac) _restoredScales.remove(display.id);
       _request('display-config', display: display.id, size: mode.size,
           refreshMilliHz: rate, systemScale: display.systemScale, modeKey: mac ? key : null,
           requestedMode: mode);
+    }
+  }
+
+  /// Restores saved virtual display settings in the platform-safe order:
+  /// macOS combines system scale + mode into one request, while Windows must
+  /// apply the saved resolution first so Windows doesn't wipe DPI on resize.
+  void restoreSaved() {
+    final resize = _resizeAfterReconnect;
+    if (resize != null) {
+      final display = active;
+      if (busy || send == null || display == null) return;
+      _resizeAfterReconnect = null;
+      if (!mac && _screens.length == 1 && display.virtual && display.canResize &&
+          display.virtualModes.any((mode) => mode.size == resize.size)) {
+        _restoredModes.add(display.id);
+        _restoredScales.add(display.id);
+        applyVirtualSelection(display, pixels: resize.size, scalePercent: resize.scale);
+        return;
+      }
+      onNotice?.call(S.ofSystem.virtualSizeUnavailable, null);
+    }
+    if (mac) {
+      restoreScale();
+      restoreMode();
+    } else {
+      restoreMode();
+      restoreScale();
     }
   }
 
@@ -827,6 +925,52 @@ class SessionDisplays extends ChangeNotifier {
       notifyListeners();
       send?.call({'kind': 'display-retry', 'id': id});
     }
+  }
+
+  void _saveVirtualMode(SessionDisplay display, VirtualDisplayMode mode, int rate) {
+    final key = _modeKey(display);
+    if (key == null) return;
+    _preferences?.write(key, jsonEncode({
+      'width': mode.size.width.toInt(),
+      'height': mode.size.height.toInt(),
+      'refreshMilliHz': rate,
+      if (mac) 'pixelDimensions': true,
+    }));
+  }
+
+  bool _finishConfirmedAdd(
+    SessionDisplay added, {
+    int? systemScale,
+    int? windowsScale,
+  }) {
+    _restoredModes.add(added.id);
+    _restoredScales.add(added.id);
+    final mode = added.currentMode;
+    final rate = mode?.refreshMilliHz;
+    if (mode != null && rate != null) {
+      _saveVirtualMode(added, mode, rate);
+    }
+    if (mac) {
+      final appliedScale = added.systemScale ?? systemScale;
+      if (appliedScale == 100 || appliedScale == 200) {
+        _rememberScale(added, appliedScale!, system: true);
+      }
+      return false;
+    }
+    if (windowsScale != null) {
+      if (added.scale != windowsScale && added.scales.contains(windowsScale)) {
+        configure(added, scale: windowsScale);
+        return true;
+      }
+      if (added.scale == windowsScale) {
+        _rememberScale(added, windowsScale);
+      } else if ((added.scale ?? 100) != windowsScale) {
+        onNotice?.call(S.ofSystem.virtualScaleUnavailable(windowsScale), null);
+      }
+    } else if (added.scale case final int liveScale) {
+      _rememberScale(added, liveScale);
+    }
+    return false;
   }
 
   void handle(Map<String, Object?> event) {
@@ -902,6 +1046,23 @@ class SessionDisplays extends ChangeNotifier {
       _reportedCurrent = event['current'] as String?;
       if (!busy) _current = _reportedCurrent;
       _capacity = (event['maxVirtual'] as num?)?.toInt() ?? 0;
+      if (!busy && _deferredAdd != null) {
+        final deferred = _deferredAdd!;
+        final matched = _screens
+            .where((screen) => screen.id == deferred.display && screen.virtual)
+            .firstOrNull;
+        if (matched != null) {
+          _deferredAdd = null;
+          _current = matched.id;
+          if (_finishConfirmedAdd(
+            matched,
+            systemScale: deferred.systemScale,
+            windowsScale: deferred.windowsScale,
+          )) {
+            return;
+          }
+        }
+      }
       notifyListeners();
       return;
     }
@@ -917,41 +1078,50 @@ class SessionDisplays extends ChangeNotifier {
         WidgetsBinding.instance.ensureVisualUpdate();
       case 'display-confirmed':
         _current = event['display'] as String?;
-        if (_pendingAdd) {
-          final added = active;
-          if (added != null && added.virtual) {
-            _restoredModes.add(added.id);
-            _restoredScales.add(added.id);
-            final key = _modeKey(added);
-            final mode = added.currentMode;
-            final rate = mode?.refreshMilliHz;
-            if (key != null && mode != null && rate != null) {
-              _preferences?.write(key, jsonEncode({
-                'width': mode.size.width.toInt(),
-                'height': mode.size.height.toInt(),
-                'refreshMilliHz': rate,
-                if (mac) 'pixelDimensions': true,
-              }));
-            }
-          }
+        final wasAdd = _pendingAdd;
+        final addSystemScale = _pendingAddSystemScale;
+        final desiredScale = _windowsScaleAfterMode;
+        final pendingScale = _pendingScale;
+        final pendingSystemScale = _pendingSystemScale;
+        final pendingMode = _pendingMode;
+        final screen = active;
+        if (pendingScale != null &&
+            screen != null &&
+            screen.virtual &&
+            (screen.id == pendingScale.display || !mac) &&
+            (screen.scale == pendingScale.scale || screen.scale == null)) {
+          final key = screen.id == pendingScale.display
+              ? pendingScale.key
+              : (_scaleKey(screen) ?? pendingScale.key);
+          _preferences?.write(key, pendingScale.scale);
+          _preferences?.write(_lastScaleKey, pendingScale.scale);
         }
-        if (_pendingScale case final pending?
-            when active?.id == pending.display &&
-                active?.scale == pending.scale) {
-          _preferences?.write(pending.key, pending.scale);
+        if (pendingSystemScale != null &&
+            screen != null &&
+            screen.virtual &&
+            (screen.id == pendingSystemScale.display || mac) &&
+            (screen.systemScale == pendingSystemScale.scale ||
+                screen.systemScale == null)) {
+          final key = screen.id == pendingSystemScale.display
+              ? pendingSystemScale.key
+              : (_systemScaleKey(screen) ?? pendingSystemScale.key);
+          _preferences?.write(key, pendingSystemScale.scale);
+          _preferences?.write(_lastSystemScaleKey, pendingSystemScale.scale);
         }
-        if (_pendingSystemScale case final pending?
-            when active?.id == pending.display &&
-                active?.systemScale == pending.scale) {
-          _preferences?.write(pending.key, pending.scale);
-        }
-        if (_pendingMode case final pending? when active?.id == pending.display) {
-          final mode = active?.currentMode;
+        if (pendingMode != null &&
+            screen != null &&
+            screen.virtual &&
+            (screen.id == pendingMode.display || !mac)) {
+          final mode = screen.currentMode;
           final rate = mode?.refreshMilliHz;
-          final requested = pending.requested;
-          if (mode != null && rate != null &&
+          final requested = pendingMode.requested;
+          if (mode != null &&
+              rate != null &&
               (requested == null || requested.matches(mode.size, rate))) {
-            _preferences?.write(pending.key, jsonEncode({
+            final key = screen.id == pendingMode.display
+                ? pendingMode.key
+                : (_modeKey(screen) ?? pendingMode.key);
+            _preferences?.write(key, jsonEncode({
               'width': mode.size.width.toInt(),
               'height': mode.size.height.toInt(),
               'refreshMilliHz': rate,
@@ -959,16 +1129,34 @@ class SessionDisplays extends ChangeNotifier {
             }));
           }
         }
-        final desiredScale = _windowsScaleAfterMode;
-        final screen = active;
         _clearPending();
-        if (desiredScale != null && screen != null && screen.virtual) {
+        if (wasAdd) {
+          if (screen != null && screen.virtual) {
+            if (_finishConfirmedAdd(
+              screen,
+              systemScale: addSystemScale,
+              windowsScale: desiredScale,
+            )) {
+              return;
+            }
+          } else if (_current case final addedId?) {
+            _restoredModes.add(addedId);
+            _restoredScales.add(addedId);
+            _deferredAdd = (
+              display: addedId,
+              systemScale: addSystemScale,
+              windowsScale: desiredScale,
+            );
+          }
+        } else if (desiredScale != null && screen != null && screen.virtual) {
           _restoredScales.add(screen.id);
           if (screen.scale != desiredScale && screen.scales.contains(desiredScale)) {
             configure(screen, scale: desiredScale);
             return;
           }
-          if ((screen.scale ?? 100) != desiredScale) {
+          if (screen.scale == desiredScale) {
+            _rememberScale(screen, desiredScale);
+          } else if ((screen.scale ?? 100) != desiredScale) {
             onNotice?.call(_strings.virtualScaleUnavailable(desiredScale), null);
           }
         }
@@ -981,8 +1169,7 @@ class SessionDisplays extends ChangeNotifier {
             return;
           }
         }
-        restoreScale();
-        restoreMode();
+        restoreSaved();
         notifyListeners();
       case 'display-waiting':
         final message = event['error'] as String?;
@@ -996,10 +1183,20 @@ class SessionDisplays extends ChangeNotifier {
         _retryable = retryable;
         _dismissWaitingNotice = onNotice?.call(message, retryable ? retry : null);
       case 'display-error':
+        final resize = _userResize;
         _current = _reportedCurrent ?? _current;
         _primaryAfterSelection = null;
+        _deferredAdd = null;
         _clearPending();
-        if (event['error'] case final String message) {
+        if (event['status'] == 'preload-on-reconnect' && event['fatal'] != true) {
+          if (resize != null && reconnectForSize?.call() == true) {
+            _resizeAfterReconnect = resize;
+          } else {
+            onNotice?.call(S.ofSystem.virtualReconnectRequired, null);
+          }
+        } else if (event['error'] == 'This custom resolution is not preloaded on a headless Windows host') {
+          onNotice?.call(S.ofSystem.virtualSizeUnavailable, null);
+        } else if (event['error'] case final String message) {
           onNotice?.call(message, null);
         }
         notifyListeners();
@@ -1131,6 +1328,7 @@ class SessionDisplays extends ChangeNotifier {
       ORMenuItem(
         label: s.nextScreen,
         icon: Icons.switch_video_outlined,
+        isKeyCombo: true,
         shortcut: nextShortcut,
         enabled: !busy && _screens.length > 1,
         onTap: next,

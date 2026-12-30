@@ -85,6 +85,12 @@ func (p *senderPacer) takePadding(now time.Time, retry *time.Duration) (senderPa
 				durationMS = 24
 				maxCount = 32
 			}
+		} else if p.direct && p.rate < 6_000_000 {
+			// Span multiple 10 ms shaper/Wi-Fi/cellular scheduling ticks so
+			// low/mid-rate probes cannot trap in a ~1.2 Mbps quantization floor
+			// and converge close to 5 Mbps bottlenecks.
+			durationMS = 32
+			maxCount = 96
 		} else if p.rate >= 12000000 {
 			durationMS = 6
 		}
@@ -99,7 +105,12 @@ func (p *senderPacer) takePadding(now time.Time, retry *time.Duration) (senderPa
 		saveLimit = min(1200*time.Millisecond, max(saveLimit, need+150*time.Millisecond))
 	}
 	if offer < q.rate || q.start.IsZero() && now.Sub(q.last) > saveLimit {
-		q.count, q.sent = 0, 0
+		if q.start.IsZero() && q.saved > 0 {
+			// Refund unused prepaid probe credit so an aborted save never burns pacing budget.
+			maxCredit := max(1400, float64(p.rate)/8*0.005)
+			p.credit = min(maxCredit, p.credit+q.saved)
+		}
+		q.count, q.sent, q.saved = 0, 0, 0
 		return senderPacket{}, false
 	}
 	if q.start.IsZero() {

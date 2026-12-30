@@ -110,7 +110,7 @@ docker compose config --quiet
 docker compose up -d --build
 ```
 
-Open `https://<your-domain>/` to load the web client, which automatically connects to the same server.
+Open `https://<your-domain>/` to load the web client (currently supports account sign-in and device management only; browser-based remote desktop viewing is not supported yet), which automatically connects to the same server.
 
 ## Reverse proxy and upgrades
 

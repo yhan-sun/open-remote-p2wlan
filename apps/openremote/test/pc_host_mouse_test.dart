@@ -11,11 +11,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_app/ctl/session_control.dart';
+import 'package:openremote_app/keyboard.dart';
+import 'package:openremote_app/pages/keyboard_settings.dart';
 import 'package:openremote_app/pages/remote_screen.dart';
+import 'package:openremote_app/pages/session.dart';
 import 'package:openremote_app/pages/session/pointer_lock_session.dart';
 import 'package:openremote_app/pages/session/session_ipc_protocol.dart';
 import 'package:openremote_app/pages/session/session_viewport_canvas.dart';
 import 'package:openremote_app/pages/session/session_views.dart';
+import 'package:openremote_native/openremote_native.dart' show OpenRemoteNative;
 import 'package:openremote_ui/openremote_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -27,6 +31,11 @@ const _target = RemoteTarget(
   source: 'source',
   target: 'pc-host',
   platform: 'windows',
+);
+
+Finder _macSymbol(String label) => find.byWidgetPredicate(
+  (widget) => widget is Icon && widget.semanticLabel == label,
+  description: 'Mac $label icon',
 );
 
 class _MockPointerLock {
@@ -251,13 +260,66 @@ void main() {
     for (final notice in PointerLockNotice.values) {
       await show(notice, '⌃⌥↩');
       expect(tester.getSize(find.byKey(card)).height, lessThanOrEqualTo(36));
-      expect(tester.getCenter(find.text('⌃')).dx, lessThan(tester.getCenter(find.text('⌥')).dx));
-      expect(tester.getCenter(find.text('⌥')).dx, lessThan(tester.getCenter(find.text('↩')).dx));
+      expect(tester.getCenter(_macSymbol('Control')).dx, lessThan(tester.getCenter(_macSymbol('Option')).dx));
+      expect(tester.getCenter(_macSymbol('Option')).dx, lessThan(tester.getCenter(_macSymbol('Return')).dx));
     }
     await show(PointerLockNotice.locked, '⇧⌘F12', scale: 2);
-    expect(find.text('⇧'), findsOneWidget);
-    expect(find.text('⌘'), findsOneWidget);
+    expect(_macSymbol('Shift'), findsOneWidget);
+    expect(_macSymbol('Command'), findsOneWidget);
     expect(find.text('F12'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Mac menu keycaps preserve named keys and distinguish plain values', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    for (final brightness in Brightness.values) {
+      await tester.pumpWidget(MaterialApp(
+        theme: ORTheme.build(brightness: brightness),
+        home: const Scaffold(
+          body: Center(
+            child: ORMenuPanel(width: 260, entries: [
+              ORMenuItem(label: '鼠标模式', shortcut: '⌃⌥⇧⌘F12', isKeyCombo: true),
+              ORMenuItem(label: '退出全屏幕', shortcut: 'fn F', isKeyCombo: true),
+              ORMenuItem(label: '画面刷新率', shortcut: '120 Hz'),
+            ]),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.byType(ORKeyCaps), findsNWidgets(2));
+      expect(find.text('120 Hz'), findsOneWidget);
+      for (final key in ['Control', 'Option', 'Shift', 'Command']) {
+        expect(_macSymbol(key), findsOneWidget);
+      }
+      for (final name in ['fn', 'F', 'F12']) {
+        expect(find.text(name), findsOneWidget);
+      }
+      final first = tester.getRect(find.byType(ORKeyCaps).first);
+      final last = tester.getRect(find.byType(ORKeyCaps).last);
+      expect(first.right, closeTo(last.right, 1));
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('Windows keeps key names in the recorder and plus signs in the menu', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final combo = LocalShortcut.togglePointerLock.byDefault;
+    await tester.pumpWidget(MaterialApp(
+      theme: ORTheme.build(brightness: Brightness.light),
+      home: Scaffold(
+        body: Column(children: [
+          ComboRecorder(combo: combo, onChanged: (_) {}),
+          ORMenuPanel(width: 330, entries: [
+            ORMenuItem(label: 'Mouse', shortcut: combo.caps(mac: false).join('+'), isKeyCombo: true),
+          ]),
+        ]),
+      ),
+    ));
+    expect(find.text('Ctrl+Alt+Enter'), findsOneWidget);
+    expect(tester.widget<ORKeyCaps>(find.byType(ORKeyCaps)).keys, ['Ctrl', 'Alt', 'Enter']);
+    expect(_macSymbol('Return'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -303,8 +365,8 @@ void main() {
         expect(find.byType(PointerLockBanner), findsOneWidget);
         if (platform == TargetPlatform.macOS) {
           expect(find.text(expectedShortcut), findsNothing);
-          for (final cap in ['⌃', '⌥', '↩']) {
-            expect(find.text(cap), findsOneWidget);
+          for (final cap in ['Control', 'Option', 'Return']) {
+            expect(_macSymbol(cap), findsOneWidget);
           }
         } else {
           expect(find.textContaining(expectedShortcut), findsOneWidget);
@@ -352,6 +414,85 @@ void main() {
 
         await _unmount(tester);
       });
+    }
+
+    Future<void> checkMouseMenu(WidgetTester tester, TargetPlatform platform) async {
+      final lock = _MockPointerLock(tester)..install();
+      addTearDown(lock.dispose);
+      final inputs = await _mountRemote(
+        tester,
+        const SessionPreviewPage(menuOpen: false, remote: _target),
+        platform: platform,
+        windowSize: const Size(1440, 900),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> select(String label) async {
+        if (OpenRemoteNative.fullScreen.value) {
+          final ball = find.bySemanticsLabel('控制中心');
+          await tester.tapAt(Offset(tester.getCenter(ball).dx, 6));
+        } else {
+          await tester.tap(find.text('控制中心'));
+        }
+        await tester.pumpAndSettle();
+        for (final item in ['外设', '鼠标模式']) {
+          await tester.tap(find.text(item));
+          await tester.pumpAndSettle();
+        }
+        expect(lock.locked, isFalse);
+        expect(find.text('⌃⌥↩'), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byType(ORMenuPanel),
+            matching: platform == TargetPlatform.macOS
+                ? _macSymbol('Return')
+                : find.text('Ctrl+Alt+Enter'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text(label));
+        await tester.pump();
+        expect(lock.locked, isFalse, reason: 'The outgoing menu still covers the picture');
+        await tester.pumpAndSettle();
+      }
+
+      inputs.clear();
+      await select('使用被控端鼠标');
+      expect(lock.locked, isTrue);
+      expect(find.textContaining('鼠标已锁定'), findsOneWidget);
+      expect(inputs.where((e) => e['kind'] == 'click'), isEmpty);
+      await lock.emit({'kind': 'delta', 'dx': 12, 'dy': -7});
+      expect(inputs.where((e) => e['kind'] == 'move-relative'), [
+        {'kind': 'move-relative', 'dx': 12, 'dy': -7},
+      ]);
+      await _pressLockShortcut(tester);
+      expect(lock.locked, isFalse);
+      OpenRemoteNative.fullScreen.value = true;
+      addTearDown(() => OpenRemoteNative.fullScreen.value = false);
+      await tester.pumpAndSettle();
+      await select('使用被控端鼠标');
+      expect(lock.locked, isTrue);
+      await _pressLockShortcut(tester);
+      await select('使用主控端鼠标');
+      expect(lock.locked, isFalse);
+      expect(tester.widget<RemoteScreen>(find.byType(RemoteScreen)).localCursor, isTrue);
+
+      lock.allowLock = false;
+      await select('使用被控端鼠标');
+      expect(lock.locked, isFalse);
+      expect(find.textContaining('未能锁定'), findsOneWidget);
+      lock.allowLock = true;
+      await tester.tapAt(const Offset(500, 400));
+      await tester.pump();
+      expect(lock.locked, isTrue);
+      await _unmount(tester);
+    }
+
+    for (final platform in [TargetPlatform.macOS, TargetPlatform.windows]) {
+      testWidgets(
+        '${platform.name} mouse menu captures after dismissal, even on reselect, and reports a failed lock',
+        (tester) => checkMouseMenu(tester, platform),
+      );
     }
 
     testWidgets('localCursor=true keeps absolute coordinates and never locks pointer', (
@@ -626,11 +767,11 @@ void main() {
       expect(sent, isEmpty);
 
       if (mac) {
-        expect(find.text('↩'), findsOneWidget);
+        expect(_macSymbol('Return'), findsOneWidget);
         rebuild(() => shared = shared.copyWith(pointerLockShortcut: '⇧⌘F12'));
         await tester.pump();
         expect(find.text('F12'), findsOneWidget);
-        expect(find.text('↩'), findsNothing);
+        expect(_macSymbol('Return'), findsNothing);
         rebuild(() => shared = shared.copyWith(pointerLockShortcut: '⌃⌥↩'));
         await tester.pump();
       } else {

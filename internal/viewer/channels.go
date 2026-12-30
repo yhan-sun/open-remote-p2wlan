@@ -112,7 +112,7 @@ func (s *viewerSession) handleChannel(peer *webrtc.PeerConnection, dc *webrtc.Da
 		dc.OnClose(func() {
 			s.mediaOutput.withActive(peer, func() { s.out.event(Event{Kind: "gamepad-unavailable"}) })
 		})
-	case "input-v1", "motion-v1":
+	case "input-v1", "motion-v1", hostio.ClickRepairChannel:
 	case "clipboard-v1":
 		if !s.accepted.Clipboard {
 			dc.Close()
@@ -685,4 +685,11 @@ func (s *viewerSession) forwardInput(raw json.RawMessage) {
 		return
 	}
 	d.Sent++
+	if label == "input-v1" {
+		s.clickFeedback.sequence++
+		if input.RepairableClick() && s.accepted.Mode == sigproto.ModeControl && s.isConnected &&
+			s.channels[hostio.ClickRepairChannel] != nil {
+			s.clickFeedback.arm(time.Now(), body)
+		}
+	}
 }

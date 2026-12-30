@@ -28,6 +28,70 @@ Map<String, Object> screen(
 };
 
 void main() {
+  for (final advertised in [true, false]) {
+    test('Windows custom size reload is bounded, advertised=$advertised', () {
+      var retries = 0;
+      final notices = <String>[];
+      final sent = <Map<String, Object>>[];
+      final model = SessionDisplays(
+        reconnectForSize: () {
+          retries++;
+          return true;
+        },
+        onNotice: (message, _) {
+          notices.add(message);
+          return null;
+        },
+      )..send = sent.add;
+      addTearDown(model.dispose);
+      void attach(String id, {bool ready = false}) {
+        model.handle({
+          'kind': 'display-list',
+          'current': id,
+          'displays': [
+            {
+              ...screen(id, virtual: true),
+              'currentMode': {'width': 1920, 'height': 1080, 'refreshMilliHz': 60000},
+              'virtualModes': [
+                if (ready)
+                  {'width': 1440, 'height': 3008, 'refreshRates': [60000]},
+              ],
+            },
+          ],
+        });
+      }
+      void reject(Object? id) => model.handle({
+        'kind': 'display-error',
+        'id': id,
+        'status': 'preload-on-reconnect',
+      });
+
+      attach('win-1');
+      model.applyVirtualSelection(model.active!, pixels: const Size(1440, 3008),
+          userSelection: true, scalePercent: 150);
+      reject('stale');
+      expect(retries, 0);
+      reject(sent.single['id']);
+      expect(retries, 1);
+      expect(notices, isEmpty);
+      model.reset();
+      model.restoreSaved();
+      expect(sent, hasLength(1));
+      attach('win-2', ready: advertised);
+      model.restoreSaved();
+      if (advertised) {
+        expect(sent, hasLength(2));
+        expect(sent.last['display'], 'win-2');
+        expect(sent.last['height'], 3008);
+        reject(sent.last['id']);
+      }
+      model.restoreSaved();
+      expect(retries, 1);
+      expect(notices, hasLength(1));
+      expect(sent, hasLength(advertised ? 2 : 1));
+    });
+  }
+
   test('refresh fallback prefers a supported floor, otherwise the minimum', () {
     const select = VirtualDisplayMode.compatibleRate;
     expect(select(120000, [144000, 60000, 90000, 90000]), 90000);
@@ -832,5 +896,178 @@ void main() {
     expect(sent2.single['height'], 1200);
     expect(sent2.single['refreshMilliHz'], 240000);
     expect(sent2.single['systemScale'], 100);
+  });
+
+  test('display-add persists confirmed scale for macOS and Windows and pre-fills rememberedVirtualScale', () async {
+    SharedPreferences.setMockInitialValues({});
+    final macPrefs = SessionPreferences(
+      'phone',
+      const SessionPreferenceHost.device('https://remote.example', 'mac-scale'),
+    );
+    await macPrefs.load();
+    final macSent = <Map<String, Object>>[];
+    final macDisplays = SessionDisplays(preferences: macPrefs, macHost: true)
+      ..send = macSent.add;
+    addTearDown(macDisplays.dispose);
+    macDisplays.handle({
+      'kind': 'display-list',
+      'current': 'physical',
+      'maxVirtual': 4,
+      'displays': [screen('physical')],
+    });
+    expect(macDisplays.rememberedVirtualScale(), isNull);
+    macDisplays.add(const Size(1206, 2444), scalePercent: 100);
+    final macAddId = macSent.single['id']! as String;
+    macDisplays.handle({
+      'kind': 'display-list',
+      'current': 'virtual-1',
+      'maxVirtual': 4,
+      'displays': [
+        screen('physical'),
+        {
+          ...screen('virtual-1', virtual: true, canRemove: true),
+          'width': 1206,
+          'height': 2444,
+          'systemScale': 100,
+          'currentMode': {'width': 1206, 'height': 2444, 'refreshMilliHz': 60000},
+        },
+      ],
+    });
+    macDisplays.handle({'kind': 'display-confirmed', 'id': macAddId, 'display': 'virtual-1'});
+    expect(macPrefs.read<int>('virtualDisplaySystemScale.1'), 100);
+    expect(macDisplays.rememberedVirtualScale(), 100);
+
+    // Windows: scale matching host default after resize still overwrites stale saved scale.
+    final winPrefs = SessionPreferences(
+      'phone',
+      const SessionPreferenceHost.device('https://remote.example', 'win-scale'),
+    );
+    await winPrefs.load();
+    winPrefs.write('virtualDisplayScale.1', 175);
+    final winSent = <Map<String, Object>>[];
+    final winDisplays = SessionDisplays(preferences: winPrefs, macHost: false)
+      ..send = winSent.add;
+    addTearDown(winDisplays.dispose);
+    winDisplays.handle({
+      'kind': 'display-list',
+      'current': 'win-1',
+      'maxVirtual': 4,
+      'displays': [
+        {
+          ...screen('win-1', virtual: true, canRemove: true),
+          'scale': 175,
+          'scales': [100, 125, 150, 175, 200],
+          'currentMode': {'width': 1920, 'height': 1080, 'refreshMilliHz': 60000},
+        },
+      ],
+    });
+    winDisplays.applyVirtualSelection(
+      winDisplays.active!,
+      pixels: const Size(1080, 2400),
+      scalePercent: 125,
+      refreshMilliHz: 60000,
+    );
+    final resizeId = winSent.single['id']! as String;
+    // Simulate Windows ReloadManagedScreens assigning a new device id win-2 already at 125%.
+    winDisplays.handle({
+      'kind': 'display-list',
+      'current': 'win-2',
+      'maxVirtual': 4,
+      'displays': [
+        {
+          ...screen('win-2', virtual: true, canRemove: true),
+          'width': 1080,
+          'height': 2400,
+          'scale': 125,
+          'scales': [100, 125, 150, 175, 200],
+          'currentMode': {'width': 1080, 'height': 2400, 'refreshMilliHz': 60000},
+        },
+      ],
+    });
+    winDisplays.handle({'kind': 'display-confirmed', 'id': resizeId, 'display': 'win-2'});
+    expect(winSent, hasLength(1));
+    expect(winPrefs.read<int>('virtualDisplayScale.1'), 125);
+    expect(winDisplays.rememberedVirtualScale(), 125);
+  });
+
+  test('Windows restoreSaved restores mode before scale so resize does not reset DPI', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = SessionPreferences(
+      'phone',
+      const SessionPreferenceHost.device('https://remote.example', 'win-order'),
+    );
+    await prefs.load();
+    prefs.write('virtualDisplayScale.1', 150);
+    prefs.write(
+      'virtualDisplayMode.1',
+      '{"width":1080,"height":2400,"refreshMilliHz":60000}',
+    );
+    final sent = <Map<String, Object>>[];
+    final displays = SessionDisplays(preferences: prefs, macHost: false)
+      ..send = sent.add;
+    addTearDown(displays.dispose);
+    displays.handle({
+      'kind': 'display-list',
+      'current': 'win-1',
+      'displays': [
+        {
+          ...screen('win-1', virtual: true, canRemove: true),
+          'width': 1920,
+          'height': 1080,
+          'scale': 100,
+          'scales': [100, 125, 150, 175, 200],
+          'currentMode': {'width': 1920, 'height': 1080, 'refreshMilliHz': 60000},
+        },
+      ],
+    });
+
+    displays.restoreSaved();
+    // Mode change goes first (no scale in this request).
+    expect(sent, hasLength(1));
+    expect(sent.single['width'], 1080);
+    expect(sent.single['height'], 2400);
+    expect(sent.single.containsKey('scale'), isFalse);
+
+    final modeId = sent.single['id']! as String;
+    // Windows switches to 1080x2400 and resets DPI to 100%.
+    displays.handle({
+      'kind': 'display-list',
+      'current': 'win-1',
+      'displays': [
+        {
+          ...screen('win-1', virtual: true, canRemove: true),
+          'width': 1080,
+          'height': 2400,
+          'scale': 100,
+          'scales': [100, 125, 150, 175, 200],
+          'currentMode': {'width': 1080, 'height': 2400, 'refreshMilliHz': 60000},
+        },
+      ],
+    });
+    displays.handle({'kind': 'display-confirmed', 'id': modeId, 'display': 'win-1'});
+
+    // Now saved scale 150% is applied at the final portrait resolution.
+    expect(sent, hasLength(2));
+    expect(sent.last['kind'], 'display-config');
+    expect(sent.last['scale'], 150);
+  });
+
+  test('legacy virtual resolution fallback orients to portrait displays', () {
+    final displays = SessionDisplays(macHost: false);
+    addTearDown(displays.dispose);
+    displays.handle({
+      'kind': 'display-list',
+      'current': 'win-portrait',
+      'displays': [
+        {
+          ...screen('win-portrait', virtual: true, canRemove: true),
+          'width': 1080,
+          'height': 2400,
+        },
+      ],
+    });
+    final sizes = displays.resolutions(const RemoteStats()).map((c) => c.pixels).toList();
+    expect(sizes.first, const Size(1080, 2400));
+    expect(sizes.every((s) => s.height > s.width), isTrue);
   });
 }

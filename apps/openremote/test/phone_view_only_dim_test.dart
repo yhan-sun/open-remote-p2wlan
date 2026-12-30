@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_app/pages/phone_session.dart';
 import 'package:openremote_app/pages/session/remote_models.dart';
+import 'package:openremote_app/pages/session/session_chrome.dart';
 import 'package:openremote_app/strings.dart';
 import 'package:openremote_app/pages/session/session_hint.dart';
 import 'package:openremote_ui/openremote_ui.dart';
@@ -94,8 +95,10 @@ void main() {
             PhoneSessionPage(
               deviceName: 'Mac Mini',
               landscape: true,
-              remote: const RemoteTarget(
-                server: 'https://remote.example.com',
+              remote: RemoteTarget(
+                server: platform == TargetPlatform.android
+                    ? 'http://remote.example.com'
+                    : 'https://remote.example.com',
                 token: 'tok',
                 source: 'phone',
                 target: 'mac-1',
@@ -119,6 +122,19 @@ void main() {
           find.byType(ORSessionDock),
         );
         expect(pendingDock.items.every((item) => item.onTap == null), isTrue);
+        // Dim the full picture, but center the message beside the dock.
+        final message = find.byType(SessionConnectingCard);
+        final backdrop = find
+            .ancestor(of: message, matching: find.byType(ColoredBox))
+            .first;
+        expect(
+          tester.getRect(backdrop),
+          Offset.zero & tester.view.physicalSize,
+        );
+        expect(
+          tester.getCenter(message).dx,
+          closeTo(tester.getTopLeft(find.byType(ORSessionDock)).dx / 2, 0.1),
+        );
 
         // Phase 1b: video & host metadata arrive, still waiting for control authorization (_controlGranted == null).
         await sendEvent({'kind': 'video-size', 'width': 1920, 'height': 1080});
@@ -459,6 +475,15 @@ void main() {
           await openSubPanel(s.security);
           final autoUnlock = find.text(s.autoUnlock);
           await scrollPanel('security', autoUnlock);
+          if (platform == TargetPlatform.android) {
+            final reason = find.text(s.unlockNeedsSecureServer);
+            expect(tester.getTopLeft(reason).dx, tester.getTopLeft(autoUnlock).dx);
+            expect(
+              tester.getTopLeft(reason).dy,
+              greaterThanOrEqualTo(tester.getBottomLeft(autoUnlock).dy),
+            );
+            expect(tester.widget<Text>(reason).maxLines, isNull);
+          }
           expectRowDisabled(autoUnlock);
           await tester.tap(autoUnlock);
           await tester.pump();

@@ -518,6 +518,7 @@ bool VideoDecoder::HardwareHevc(VideoSurfaces* surfaces) {
 }
 
 std::vector<std::string> VideoDecoder::ListDecoders(VideoSurfaces* surfaces) {
+  if (!Foundation::Available()) return {};
   std::vector<std::string> list;
   const bool hevc = CanDecodeHevc(surfaces);
   if (HardwareHevc(surfaces)) list.push_back("h265:hardware");
@@ -539,6 +540,9 @@ ColorCapReport VideoDecoder::ProbeHevcColorDecode(VideoSurfaces* surfaces, uint8
   const bool use_software = software_override < 0 ? software() : (software_override != 0);
   if (use_software) {
     return {false, "software_decode_enabled", "Software decoding preference is enabled"};
+  }
+  if (!Foundation::Available()) {
+    return {false, "mf_unavailable", "Media Foundation is unavailable"};
   }
   if (!surfaces) {
     return {false, "d3d_unavailable", "No D3D11 video surfaces available"};
@@ -613,7 +617,7 @@ bool VideoDecoder::Decode(const uint8_t* data, size_t size, bool is_av1, uint64_
   } else if (av1()) {
     return true;
   }
-  if (impl_->broken) return false;
+  if (impl_->broken || !impl_->decoder || !impl_->foundation.ok()) return false;
   ComPtr<IMFSample> sample;
   ComPtr<IMFMediaBuffer> buffer;
   if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(size), &buffer))) return true;

@@ -940,11 +940,15 @@ func (s *hostSession) setupPeer(receiver *filetransfer.Receiver, writeSignal fun
 	if err = s.connectWindowRemote(answer.SDP); err != nil {
 		return err
 	}
-	if hostio.AdvertisedFEC(answer.SDP) == hostio.FECXOR1 {
-		if entry, ok := senderFECs.Load(pc); ok {
+	if entry, ok := senderFECs.Load(pc); ok {
+		fec := entry.(*fecSender)
+		if hostio.AdvertisedRTPFEC(answer.SDP) == hostio.FECRTPRS1 {
+			fec.setRSEnabled(true)
+			fec.setRTPEnabled(true)
+		} else if hostio.AdvertisedFEC(answer.SDP) == hostio.FECXOR1 {
 			ordered, retries := false, uint16(0)
 			if dc, e := pc.CreateDataChannel(hostio.FECChannel, &webrtc.DataChannelInit{Ordered: &ordered, MaxRetransmits: &retries}); e == nil {
-				entry.(*fecSender).setChannel(dc)
+				fec.setChannel(dc)
 			}
 		}
 	}

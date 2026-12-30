@@ -115,6 +115,8 @@ void main() {
           children: [
             ORMenuItem(
               label: 'Mute',
+              shortcut: '⌥⌘M',
+              isKeyCombo: true,
               checked: checked,
               onTap: () => checked = !checked,
             ),
@@ -134,6 +136,8 @@ void main() {
     expect(old.icon, Icons.volume_up_outlined);
     expect((old.children!.last as ORMenuSlider).mutedIcon, Icons.volume_off_outlined);
     final mute = old.children!.first as ORMenuItem;
+    expect(mute.shortcut, '⌥⌘M');
+    expect(mute.isKeyCombo, isTrue);
     mute.onTap!();
     (old.children!.last as ORMenuSlider).onChanged!(75);
     final updated = (read().single as ORMenuItem).children!;

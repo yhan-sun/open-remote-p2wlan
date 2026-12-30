@@ -30,6 +30,7 @@ class ORMenuItem extends ORMenuEntry {
     required this.label,
     this.icon,
     this.shortcut,
+    this.isKeyCombo = false,
     this.checked = false,
     this.destructive = false,
     this.enabled = true,
@@ -42,6 +43,9 @@ class ORMenuItem extends ORMenuEntry {
   final String label;
   final IconData? icon;
   final String? shortcut;
+
+  /// Ordinary trailing values (resolution, codec, etc.) remain plain text.
+  final bool isKeyCombo;
   final bool checked;
   final bool destructive;
   final bool enabled;
@@ -364,6 +368,8 @@ class _MenuRow extends StatelessWidget {
             : item.destructive
                 ? c.danger
                 : c.textPrimary;
+    final caps = item.isKeyCombo && item.shortcut != null && Theme.of(context).platform == TargetPlatform.macOS;
+    final label = Text(item.label, style: t.body.copyWith(color: fg));
     final dim = active ? c.onAccent.withValues(alpha: 0.78) : c.textSecondary;
     return MouseRegion(
       onEnter: onEnter == null ? null : (_) => onEnter!(),
@@ -398,7 +404,20 @@ class _MenuRow extends StatelessWidget {
             ],
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(item.label, style: t.body.copyWith(color: fg)),
+                if (caps)
+                  Row(children: [
+                    Expanded(child: label),
+                    const SizedBox(width: ORSpace.sm),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 116),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: ORKeyCaps.mac(item.shortcut!, color: active ? fg : dim, compact: true),
+                      ),
+                    ),
+                  ])
+                else
+                  label,
                 if (item.detail != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 1),
@@ -418,7 +437,7 @@ class _MenuRow extends StatelessWidget {
                     style: t.caption.copyWith(
                         fontSize: 10, fontWeight: FontWeight.w700, color: active ? c.accent : Colors.white)),
               ),
-            if (item.shortcut != null)
+            if (!caps && item.shortcut != null)
               Padding(
                 padding: const EdgeInsets.only(left: ORSpace.md, top: 1),
                 child: Text(item.shortcut!, style: t.label.copyWith(color: dim)),

@@ -256,6 +256,9 @@ class MainActivity : FlutterActivity() {
                         if (shared.isSuccess) result.success(null) else result.error("share_failed", null, null)
                     }
                 }
+                "hasMicrophonePermission" -> result.success(
+                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                )
                 "requestMicrophone" -> {
                     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                         result.success(true)

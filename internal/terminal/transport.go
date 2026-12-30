@@ -273,7 +273,7 @@ func connect(ctx context.Context, origin string, reg start, local bool, lines <-
 	}
 	logging.Event("terminal-waiting")
 	events.send(reply{Kind: "waiting"})
-	return exchange(ctx, ws, local, nil, "", sigproto.Message{}, lines, events)
+	return exchange(ctx, ws, local, nil, "", sigproto.Message{RelayOnly: reg.RelayOnly}, lines, events)
 }
 func exchange(ctx context.Context, ws *websocket.Conn, local bool, m *manager, id string, request sigproto.Message, commands <-chan []byte, events *sink) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -288,6 +288,12 @@ func exchange(ctx context.Context, ws *websocket.Conn, local bool, m *manager, i
 	logging.Event("terminal-accepted")
 	if accepted.Mode != sigproto.ModeTerminal || accepted.Files || accepted.Audio || accepted.Clipboard {
 		return errors.New("终端授权不匹配")
+	}
+	if m == nil && request.RelayOnly && !accepted.RelayOnly {
+		return errors.New("信令服务器不支持指定安全中转")
+	}
+	if accepted.RelayOnly && !sigproto.HasTURN(accepted.ICEServers) {
+		return errors.New("服务器未配置可用的 TURN 中转")
 	}
 	se := webrtc.SettingEngine{}
 	rtc.ConfigureSettings(&se, local, false, 65536)

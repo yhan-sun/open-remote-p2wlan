@@ -139,6 +139,10 @@ func receiveWithBuffers(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, em
 	if entry, ok := viewerFECs.Load(pc); ok {
 		fecRec = entry.(*fecReceiver)
 		fecCh = fecRec.attach(ssrc)
+		if track.HasRTX() {
+			unbind := fecRec.feedback.bind(uint32(track.RtxSSRC()), ssrc)
+			defer unbind()
+		}
 		defer fecRec.detach(ssrc)
 	}
 	var timer *time.Timer
@@ -258,6 +262,11 @@ func receiveWithBuffers(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, em
 				rtt := time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
 				a.wait = reorderWaitFor(rtt)
 				gaps.setRTT(rtt)
+				if fecRec != nil && fecRec.rsActive(now) && rtt >= 35*time.Millisecond {
+					gaps.setReorderWait(min(16*time.Millisecond, max(nackReorderWait, rtt/5)))
+				} else {
+					gaps.setReorderWait(nackReorderWait)
+				}
 			}
 		}
 		if elapsed := now.Sub(receiveWindow); elapsed >= 250*time.Millisecond {

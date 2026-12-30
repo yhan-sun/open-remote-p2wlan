@@ -198,8 +198,9 @@ func (l *lockedFrameWriter) writeCommand(v any) error {
 	return l.writeFrame(hostio.Frame{Kind: hostio.Command, Data: data})
 }
 
-// RunDaemon starts presence (with device-tools / port forwarding), files-host,
-// terminal-host, and the resident desktop agent bridged to open-remote-linux-worker.
+// RunDaemon starts presence (with device-tools / port forwarding), on-demand
+// files-host and terminal-host (falling back to standing loops on older
+// servers), and the resident desktop agent bridged to open-remote-linux-worker.
 func RunDaemon(ctx context.Context, cfg Config, workerPath string) error {
 	if cfg.Server == "" || cfg.Token == "" || cfg.DeviceID == "" {
 		return errors.New("host is not logged in; run `open-remote host login` first")
@@ -210,30 +211,22 @@ func RunDaemon(ctx context.Context, cfg Config, workerPath string) error {
 	}
 
 	details := CollectDetails()
+	services := newOnDemandServices(ctx, cfg)
 	var wg sync.WaitGroup
 
-	// 1. Presence + Device Tools + Port Forwarding
+	// 1. Presence + Device Tools + Port Forwarding + On-Demand Wake
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = RunPresence(ctx, cfg, details)
+		_ = RunPresenceWithOptions(ctx, cfg, details, PresenceOptions{
+			WakeFiles:       cfg.Accepts,
+			WakeTerminal:    cfg.Accepts,
+			OnWakeService:   services.Wake,
+			OnWakeSupported: services.OnWakeSupported,
+		})
 	}()
 
-	// 2. File Transfer Host
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		RunFilesHostLoop(ctx, cfg)
-	}()
-
-	// 3. Terminal (PTY) Host
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		RunTerminalHostLoop(ctx, cfg)
-	}()
-
-	// 4. Desktop Capture / Control Agent (waits for X11 graphical session if needed)
+	// 2. Desktop Capture / Control Agent (waits for X11 graphical session if needed)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -263,7 +256,182 @@ func RunDaemon(ctx context.Context, cfg Config, workerPath string) error {
 
 	<-ctx.Done()
 	wg.Wait()
+	services.Wait()
 	return nil
+}
+
+const (
+	linuxFilesIdleTimeout    = 20 * time.Second
+	linuxTerminalIdleTimeout = 30 * time.Second
+)
+
+type onDemandServices struct {
+	ctx             context.Context
+	cfg             Config
+	filesIdle       time.Duration
+	terminalIdle    time.Duration
+	mu              sync.Mutex
+	legacyStarted   bool
+	filesRunning    bool
+	filesBusy       bool
+	filesTimer      *time.Timer
+	filesCancel     context.CancelFunc
+	terminalRunning bool
+	terminalActive  map[string]struct{}
+	terminalTimer   *time.Timer
+	terminalCancel  context.CancelFunc
+	wg              sync.WaitGroup
+}
+
+func newOnDemandServices(ctx context.Context, cfg Config) *onDemandServices {
+	return &onDemandServices{
+		ctx:          ctx,
+		cfg:          cfg,
+		filesIdle:    linuxFilesIdleTimeout,
+		terminalIdle: linuxTerminalIdleTimeout,
+	}
+}
+
+func (s *onDemandServices) OnWakeSupported(supported bool) {
+	if supported || !s.cfg.Accepts {
+		return
+	}
+	s.mu.Lock()
+	if s.legacyStarted || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.legacyStarted = true
+	s.wg.Add(2)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		RunFilesHostLoop(s.ctx, s.cfg)
+	}()
+	go func() {
+		defer s.wg.Done()
+		RunTerminalHostLoop(s.ctx, s.cfg)
+	}()
+}
+
+func (s *onDemandServices) Wake(mode string) {
+	if !s.cfg.Accepts || s.ctx.Err() != nil {
+		return
+	}
+	switch mode {
+	case sigproto.ModeFiles:
+		s.wakeFiles()
+	case sigproto.ModeTerminal:
+		s.wakeTerminal()
+	}
+}
+
+func (s *onDemandServices) wakeFiles() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.legacyStarted || s.ctx.Err() != nil {
+		return
+	}
+	if s.filesRunning {
+		if !s.filesBusy && s.filesTimer != nil {
+			s.filesTimer.Reset(s.filesIdle)
+		}
+		return
+	}
+	svcCtx, cancel := context.WithCancel(s.ctx)
+	s.filesRunning = true
+	s.filesBusy = false
+	s.filesCancel = cancel
+	s.filesTimer = time.AfterFunc(s.filesIdle, cancel)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			if s.filesTimer != nil {
+				s.filesTimer.Stop()
+				s.filesTimer = nil
+			}
+			s.filesRunning = false
+			s.filesBusy = false
+			s.filesCancel = nil
+			s.mu.Unlock()
+			cancel()
+		}()
+		_ = runFilesHostWithHook(svcCtx, s.cfg, func(kind string) {
+			if kind == "request" || kind == "connected" {
+				s.mu.Lock()
+				s.filesBusy = true
+				if s.filesTimer != nil {
+					s.filesTimer.Stop()
+					s.filesTimer = nil
+				}
+				s.mu.Unlock()
+			}
+		})
+	}()
+}
+
+func (s *onDemandServices) wakeTerminal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.legacyStarted || s.ctx.Err() != nil {
+		return
+	}
+	if s.terminalRunning {
+		if len(s.terminalActive) == 0 && s.terminalTimer != nil {
+			s.terminalTimer.Reset(s.terminalIdle)
+		}
+		return
+	}
+	svcCtx, cancel := context.WithCancel(s.ctx)
+	s.terminalRunning = true
+	s.terminalActive = make(map[string]struct{})
+	s.terminalCancel = cancel
+	s.terminalTimer = time.AfterFunc(s.terminalIdle, cancel)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			if s.terminalTimer != nil {
+				s.terminalTimer.Stop()
+				s.terminalTimer = nil
+			}
+			s.terminalRunning = false
+			s.terminalActive = nil
+			s.terminalCancel = nil
+			s.mu.Unlock()
+			cancel()
+		}()
+		_ = runTerminalHostWithHook(svcCtx, s.cfg, func(kind, id string) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			switch kind {
+			case "request":
+				if id != "" {
+					s.terminalActive[id] = struct{}{}
+				}
+				if s.terminalTimer != nil {
+					s.terminalTimer.Stop()
+					s.terminalTimer = nil
+				}
+			case "left":
+				delete(s.terminalActive, id)
+				if len(s.terminalActive) == 0 && s.terminalCancel != nil {
+					if s.terminalTimer != nil {
+						s.terminalTimer.Stop()
+					}
+					cancelFn := s.terminalCancel
+					s.terminalTimer = time.AfterFunc(s.terminalIdle, cancelFn)
+				}
+			}
+		})
+	}()
+}
+
+func (s *onDemandServices) Wait() {
+	s.wg.Wait()
 }
 
 // RunDesktopAgent runs agent.Run in resident account mode and bridges it with
@@ -443,6 +611,10 @@ func RunFilesHostLoop(ctx context.Context, cfg Config) {
 }
 
 func runFilesHostOnce(ctx context.Context, cfg Config) error {
+	return runFilesHostWithHook(ctx, cfg, nil)
+}
+
+func runFilesHostWithHook(ctx context.Context, cfg Config, onEvent func(kind string)) error {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	done := make(chan error, 1)
@@ -483,12 +655,18 @@ func runFilesHostOnce(ctx context.Context, cfg Config) error {
 		case "ready":
 			log.Printf("linux-host files: ready")
 		case "request":
+			if onEvent != nil {
+				onEvent(ev.Kind)
+			}
 			mode := "deny"
 			if cfg.Accepts && ((ev.Account && !ev.Assist) || (ev.Assist && ev.Verified)) {
 				mode = sigproto.ModeFiles
 			}
 			_ = enc.Encode(filetransfer.HostCommand{Kind: "approval", Mode: mode})
 		case "connected":
+			if onEvent != nil {
+				onEvent(ev.Kind)
+			}
 			log.Printf("linux-host files: session connected (%s)", ev.Route)
 		case "ended":
 			_ = inW.Close()
@@ -523,6 +701,10 @@ func RunTerminalHostLoop(ctx context.Context, cfg Config) {
 }
 
 func runTerminalHostOnce(ctx context.Context, cfg Config) error {
+	return runTerminalHostWithHook(ctx, cfg, nil)
+}
+
+func runTerminalHostWithHook(ctx context.Context, cfg Config, onEvent func(kind, id string)) error {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	done := make(chan error, 1)
@@ -564,11 +746,18 @@ func runTerminalHostOnce(ctx context.Context, cfg Config) error {
 		case "ready":
 			log.Printf("linux-host terminal: ready")
 		case "request":
+			if onEvent != nil {
+				onEvent(ev.Kind, ev.ID)
+			}
 			_ = enc.Encode(map[string]any{
 				"kind":  "decision",
 				"id":    ev.ID,
 				"allow": cfg.Accepts,
 			})
+		case "left":
+			if onEvent != nil {
+				onEvent(ev.Kind, ev.ID)
+			}
 		}
 	}
 	_ = inW.Close()

@@ -101,9 +101,11 @@ class ORListRow extends StatelessWidget {
   const ORListRow({
     super.key,
     required this.title,
+    this.titleWidget,
     this.subtitle,
     this.icon,
     this.trailing,
+    this.expandTrailing = false,
     this.onTap,
     this.showChevron = false,
     this.destructive = false,
@@ -116,9 +118,15 @@ class ORListRow extends StatelessWidget {
   static const plainIconIndent = 14.0 + 20 + ORSpace.md;
 
   final String title;
+
+  /// Optional visual label, for example a sequence of key caps. Tappable
+  /// rows still use [title] for the accessible name.
+  final Widget? titleWidget;
   final String? subtitle;
   final IconData? icon;
   final Widget? trailing;
+  /// Size a short title to its contents and give the remaining width to [trailing].
+  final bool expandTrailing;
   final VoidCallback? onTap;
   final bool showChevron;
   final bool destructive;
@@ -134,6 +142,18 @@ class ORListRow extends StatelessWidget {
     final c = context.or.colors;
     final t = context.or.text;
     final m = context.or.metrics;
+    final fillValue = expandTrailing && trailing != null;
+    final label = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        titleWidget ?? Text(title, style: (prominent ? t.headline.copyWith(fontWeight: FontWeight.w400) : m.isMobileLayout ? t.body.copyWith(fontSize: 15) : t.body).copyWith(color: destructive ? c.danger : c.textPrimary)),
+        if (subtitle != null) ...[
+          SizedBox(height: prominent ? ORSpace.xs : 2),
+          Text(subtitle!, style: prominent ? t.label.copyWith(fontWeight: FontWeight.w400) : t.caption),
+        ],
+      ],
+    );
     Widget row(Color overlay) => Container(
           color: overlay,
           constraints: BoxConstraints(minHeight: prominent ? 72 : m.listRowHeight),
@@ -157,20 +177,11 @@ class ORListRow extends StatelessWidget {
               ),
               const SizedBox(width: ORSpace.md),
             ],
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(title, style: (prominent ? t.headline.copyWith(fontWeight: FontWeight.w400) : m.isMobileLayout ? t.body.copyWith(fontSize: 15) : t.body).copyWith(color: destructive ? c.danger : c.textPrimary)),
-                  if (subtitle != null) ...[
-                    SizedBox(height: prominent ? ORSpace.xs : 2),
-                    Text(subtitle!, style: prominent ? t.label.copyWith(fontWeight: FontWeight.w400) : t.caption),
-                  ],
-                ],
-              ),
-            ),
-            if (trailing != null) ...[const SizedBox(width: ORSpace.md), trailing!],
+            if (fillValue) label else Expanded(child: label),
+            if (trailing != null) ...[
+              const SizedBox(width: ORSpace.md),
+              if (fillValue) Expanded(child: trailing!) else trailing!,
+            ],
             if (showChevron) Icon(AppIcons.chevronRight, size: 20, color: c.textTertiary),
           ]),
         );

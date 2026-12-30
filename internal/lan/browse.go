@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pepedd864/open-remote/internal/rtc"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/ipv4"
 )
@@ -34,7 +35,7 @@ func (n *node) browseLocal(slots chan struct{}) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for n.ctx.Err() == nil {
-		ifaces, _ := net.Interfaces()
+		ifaces, _ := rtc.SystemInterfaces()
 		var wg sync.WaitGroup
 		for _, nic := range ifaces {
 			if nic.Flags&(net.FlagUp|net.FlagMulticast) != net.FlagUp|net.FlagMulticast ||
@@ -47,7 +48,8 @@ func (n *node) browseLocal(slots chan struct{}) {
 				if !ok || subnet.IP.To4() == nil || !(subnet.IP.IsPrivate() || subnet.IP.IsLinkLocalUnicast()) {
 					continue
 				}
-				wg.Go(func() { n.browseInterface(nic, subnet, packet, slots) })
+				iface := nic.Interface
+				wg.Go(func() { n.browseInterface(iface, subnet, packet, slots) })
 				break
 			}
 		}

@@ -20,7 +20,7 @@ import (
 
 const (
 	// Adaptive FEC activation thresholds:
-	// - High-RTT path (>=35 ms, where every NACK stalls >=100 ms): enable at >=0.5% loss.
+	// - High-RTT path (>=35 ms, where every NACK stalls >=100 ms): enable at >=0.3% loss.
 	// - Low-RTT path (<35 ms, LAN): enable only at >=1.5% loss (protects large IDRs & small frames).
 	// - Normal clean network (0% loss): completely OFF -> 0 bytes/s overhead.
 	fecHighRTTThreshold  = 35 * time.Millisecond
@@ -31,25 +31,30 @@ const (
 	fecLowBitrateCeiling = 2_000_000       // <2 Mbps actual video rate: prioritize small interactive frames
 	fecInteractiveCeil   = 1_000_000       // <1 Mbps interactive traffic keeps small-frame parity even if queued
 	fecSmallSingleMax    = 900             // single-packet frame payload size eligible for 1:1 parity
-	fecSmallFrameMaxPkts = 4               // small frame packet count eligible for per-frame XOR parity
+	fecSmallFrameMaxPkts = 4               // small frame packet count eligible for per-frame parity
 	fecMaxGroupSize      = 16
-	fecMaxBufferedBytes  = 16 << 10 // drop parity if PR-SCTP buffer >16 KB (never back up control/input)
+	fecRSMaxPBlock       = 16
+	fecRSMaxIDRBlock     = 20
+	fecRSMaxPayload      = 1360     // keep 12B RS hdr + 8B meta + payload + RTP/SRTP/UDP < 1500 MTU
+	fecMaxBufferedBytes  = 16 << 10 // drop legacy PR-SCTP parity if buffer >16 KB
 )
 
-// fecSender adds adaptive XOR parity to video RTP streams. On high-RTT
-// routes even a single missing packet can delay a frame by the NACK
-// interval plus a round trip.
-// Parity packets travel on an unordered, 0-retransmit PR-SCTP data channel ("fec-v1")
-// negotiated via a=x-openremote-fec:xor1 in the viewer's SDP answer, keeping RTP media
-// sequence numbers clean (lost parity is never NACKed) and preserving 100% compatibility
-// with older viewers and browsers. Placed after the pacer so parity is naturally paced;
-// ignores NACK retransmissions via monotonic maxSeq tracking.
+// fecSender adds adaptive forward error correction to video RTP streams.
+// When the viewer advertises a=x-openremote-fec-rtp:rs1, systematic Cauchy
+// Reed-Solomon parity packets travel directly over RTP/SRTP on the stream's
+// RTX SSRC (PayloadType 122), avoiding SCTP congestion-window collapses under
+// heavy random loss and leaving control/input data channels untouched.
+// Older viewers advertising only a=x-openremote-fec:xor1 keep the unordered,
+// 0-retransmit PR-SCTP data channel ("fec-v1") with single-parity XOR1.
 type fecSender struct {
 	pacer *senderPacer
 	interceptor.NoOp
 
 	// Atomic metrics updated on applyBitrate (~1-10 Hz) so the RTP hot path is lock-free when OFF.
 	active          atomic.Bool
+	rtpEnabled      atomic.Bool
+	rsEnabled       atomic.Bool
+	spare           atomic.Bool
 	epoch           atomic.Uint64
 	lossPerm        atomic.Int32
 	rttMs           atomic.Int32
@@ -68,6 +73,7 @@ type fecSender struct {
 type fecStream struct {
 	mu          sync.Mutex
 	ssrc        uint32
+	rtxSSRC     uint32
 	hevc        bool
 	h264        bool
 	epoch       uint64
@@ -77,13 +83,22 @@ type fecStream struct {
 	frameActive bool
 	frameIDR    bool
 	framePkts   int
-	baseSeq     uint16
-	nextSeq     uint16
-	count       int
-	xorTS       uint32
-	xorLen      uint16
-	xorMPT      byte
-	xorBuf      []byte
+
+	// Legacy XOR1 (v1) accumulator.
+	baseSeq uint16
+	nextSeq uint16
+	count   int
+	xorTS   uint32
+	xorLen  uint16
+	xorMPT  byte
+	xorBuf  []byte
+
+	// Systematic Cauchy Reed-Solomon (v2) block accumulator.
+	rsBaseSeq    uint16
+	rsNextSeq    uint16
+	rsCount      int
+	rsMaxPayload int
+	rsShards     [hostio.RSMaxData][]byte
 }
 
 var senderFECs sync.Map // map[*webrtc.PeerConnection]*fecSender
@@ -111,6 +126,14 @@ func (f *fecSender) setChannel(dc *webrtc.DataChannel) {
 	f.dc.Store(dc)
 }
 
+func (f *fecSender) setRTPEnabled(enabled bool) {
+	f.rtpEnabled.Store(enabled)
+}
+
+func (f *fecSender) setRSEnabled(enabled bool) {
+	f.rsEnabled.Store(enabled)
+}
+
 func (f *fecSender) Close() error {
 	f.mu.Lock()
 	if !f.closed {
@@ -119,15 +142,17 @@ func (f *fecSender) Close() error {
 			senderFECs.Delete(f.peer)
 		}
 		f.dc.Store(nil)
+		f.rtpEnabled.Store(false)
+		f.rsEnabled.Store(false)
 	}
 	f.mu.Unlock()
 	return nil
 }
 
 // updateMetrics adjusts adaptive FEC state from live loss, RTT, sent bitrate,
-// congestion state (local pacer or bottleneck RTT queue excess >=25 ms), and
-// whether the minRTT baseline has warmed up. On a clean network (loss == 0) or
-// pure rate-limited congestion (tail-drop only), active stays false -> 0 bytes/s overhead.
+// congestion state (local pacer or real bottleneck queue/drop-bound pressure),
+// and whether the minRTT baseline has warmed up. On a clean network (loss == 0)
+// or pure rate-limited congestion (tail-drop only), active stays false -> 0 bytes/s overhead.
 func (f *fecSender) updateMetrics(now time.Time, lossPermille int, curRTT time.Duration, sentRate int, congested, rttReady bool) {
 	f.lossPerm.Store(int32(lossPermille))
 	f.rttMs.Store(int32(curRTT / time.Millisecond))
@@ -164,16 +189,26 @@ func (f *fecSender) updateMetrics(now time.Time, lossPermille int, curRTT time.D
 	f.active.Store(false)
 }
 
+func (f *fecSender) useRTPTransport(rtxSSRC uint32) bool {
+	return f.rtpEnabled.Load() && rtxSSRC != 0 && f.pacer != nil
+}
+
+func (f *fecSender) useRSCoding() bool {
+	return f.rsEnabled.Load() || f.rtpEnabled.Load()
+}
+
 func (f *fecSender) BindLocalStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
 	mime := strings.ToLower(info.MimeType)
 	if !strings.HasPrefix(mime, "video/") {
 		return writer
 	}
 	mediaSSRC := info.SSRC
+	rtxSSRC := info.SSRCRetransmission
 	st := &fecStream{
-		ssrc: mediaSSRC,
-		hevc: strings.Contains(mime, "h265") || strings.Contains(mime, "hevc"),
-		h264: strings.Contains(mime, "h264"),
+		ssrc:    mediaSSRC,
+		rtxSSRC: rtxSSRC,
+		hevc:    strings.Contains(mime, "h265") || strings.Contains(mime, "hevc"),
+		h264:    strings.Contains(mime, "h264"),
 	}
 	f.mu.Lock()
 	f.streams[mediaSSRC] = st
@@ -187,8 +222,35 @@ func (f *fecSender) BindLocalStream(info *interceptor.StreamInfo, writer interce
 		if !f.active.Load() {
 			return n, err
 		}
+		if f.useRTPTransport(rtxSSRC) {
+			var msgs [][]byte
+			if f.useRSCoding() {
+				msgs = f.processPacketRS(st, header, payload)
+			} else if msg := f.processPacket(st, header, payload); msg != nil {
+				msgs = [][]byte{msg}
+			}
+			for _, msg := range msgs {
+				if f.pacer.reserveFEC(time.Now(), len(msg)) {
+					_ = f.pacer.writeFEC(mediaSSRC, &rtp.Header{
+						Version:     2,
+						PayloadType: hostio.FECRTPPayloadType,
+						SSRC:        rtxSSRC,
+						Timestamp:   header.Timestamp,
+					}, msg)
+				}
+			}
+			return n, err
+		}
 		dc := f.dc.Load()
 		if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+			return n, err
+		}
+		if f.useRSCoding() {
+			for _, msg := range f.processPacketRS(st, header, payload) {
+				if dc.BufferedAmount() < fecMaxBufferedBytes && (f.pacer == nil || f.pacer.reserveFEC(time.Now(), len(msg))) {
+					_ = dc.Send(msg)
+				}
+			}
 			return n, err
 		}
 		if msg := f.processPacket(st, header, payload); msg != nil {
@@ -206,7 +268,7 @@ func (f *fecSender) UnbindLocalStream(info *interceptor.StreamInfo) {
 	f.mu.Unlock()
 }
 
-// groupSize decides the XOR protection group size (0 = skip parity for this packet).
+// groupSize decides the legacy XOR1 protection group size (0 = skip parity for this packet).
 func (f *fecSender) groupSize(isIDR bool, framePkts, payloadLen int, marker bool) int {
 	loss := int(f.lossPerm.Load())
 	rttMs := int(f.rttMs.Load())
@@ -265,6 +327,196 @@ func (f *fecSender) groupSize(isIDR bool, framePkts, payloadLen int, marker bool
 	}
 }
 
+// rsParityCount decides how many Reed-Solomon parity shards m to emit for a
+// completed block of k source packets. Returns 0 when parity is skipped.
+func (f *fecSender) rsParityCount(isIDR bool, k, framePkts, payloadLen int, marker bool) int {
+	if k <= 0 {
+		return 0
+	}
+	loss := int(f.lossPerm.Load())
+	rttMs := int(f.rttMs.Load())
+	sent := int(f.sentRate.Load())
+	congested := f.congested.Load()
+	lowRate := sent > 0 && sent < fecLowBitrateCeiling
+
+	// Priority 1: low-bitrate interactive small frames (clicks/drags).
+	if lowRate && framePkts <= fecSmallFrameMaxPkts && (!congested || sent < fecInteractiveCeil) {
+		if framePkts == 1 && marker && payloadLen <= fecSmallSingleMax {
+			if loss >= 60 {
+				return 2
+			}
+			return 1
+		}
+		if loss >= 60 {
+			return min(3, max(2, k))
+		}
+		return 1
+	}
+
+	// Priority 2: IDR keyframes.
+	if isIDR {
+		switch {
+		case loss >= 80:
+			return min(12, max(2, (k*45+99)/100+1))
+		case loss >= 50:
+			return min(10, max(2, (k*35+99)/100+1))
+		case loss >= 25:
+			return min(8, max(2, (k*25+99)/100))
+		default:
+			return max(1, (k*15+99)/100)
+		}
+	}
+
+	// Priority 3: normal P-frames. Never amplify bottleneck tail-drop.
+	if congested {
+		return 0
+	}
+	if loss < 10 && rttMs < int(fecHighRTTThreshold/time.Millisecond) {
+		return 0
+	}
+	switch {
+	case loss >= 80:
+		m := min(10, max(2, (k*35+99)/100+1))
+		// At long RTT a residual erasure can stall all dependent pictures
+		// for a full round trip. reserveFEC still charges every shard.
+		if k >= 2 && m < 10 && f.spare.Load() {
+			m++
+		}
+		return m
+	case loss >= 50:
+		return min(8, max(2, (k*25+99)/100+1))
+	case loss >= 25:
+		return min(6, max(1, (k*18+99)/100))
+	case loss >= 10:
+		return 1
+	default:
+		if rttMs >= int(fecHighRTTThreshold/time.Millisecond) {
+			return 1
+		}
+		return 0
+	}
+}
+
+func (f *fecSender) processPacketRS(st *fecStream, header *rtp.Header, payload []byte) [][]byte {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if curEpoch := f.epoch.Load(); st.epoch != curEpoch {
+		st.epoch = curEpoch
+		st.hasMaxSeq = false
+		st.frameActive = false
+		st.resetGroup()
+		st.resetRS()
+	}
+	if st.hasMaxSeq && int16(header.SequenceNumber-st.maxSeq) <= 0 {
+		return nil
+	}
+	st.maxSeq = header.SequenceNumber
+	st.hasMaxSeq = true
+
+	if !st.frameActive || st.frameTS != header.Timestamp {
+		st.frameActive = true
+		st.frameTS = header.Timestamp
+		st.frameIDR = isRTPKeyframePayload(payload, st.hevc, st.h264)
+		st.framePkts = 0
+		if st.rsCount > 0 {
+			st.resetRS()
+		}
+	}
+	st.framePkts++
+	if !st.frameIDR && st.framePkts <= 4 && isRTPKeyframePayload(payload, st.hevc, st.h264) {
+		st.frameIDR = true
+	}
+
+	if len(payload) > fecRSMaxPayload {
+		st.resetRS()
+		if header.Marker {
+			st.frameActive = false
+		}
+		return nil
+	}
+
+	if st.rsCount > 0 && header.SequenceNumber != st.rsNextSeq {
+		st.resetRS()
+	}
+	if st.rsCount == 0 {
+		st.rsBaseSeq = header.SequenceNumber
+		st.rsNextSeq = header.SequenceNumber
+	}
+
+	idx := st.rsCount
+	needLen := hostio.FECRSMetaLen + len(payload)
+	buf := st.rsShards[idx]
+	if cap(buf) < needLen || cap(buf) > hostio.FECRSMetaLen+fecRSMaxPayload {
+		buf = make([]byte, needLen)
+	} else {
+		buf = buf[:needLen]
+	}
+	binary.BigEndian.PutUint32(buf[0:4], header.Timestamp)
+	binary.BigEndian.PutUint16(buf[4:6], uint16(len(payload)))
+	mpt := header.PayloadType & 0x7F
+	if header.Marker {
+		mpt |= 0x80
+	}
+	buf[6] = mpt
+	buf[7] = 0
+	copy(buf[hostio.FECRSMetaLen:], payload)
+	st.rsShards[idx] = buf
+	st.rsCount++
+	st.rsNextSeq = header.SequenceNumber + 1
+	if len(payload) > st.rsMaxPayload {
+		st.rsMaxPayload = len(payload)
+	}
+
+	kMax := fecRSMaxPBlock
+	if st.frameIDR {
+		kMax = fecRSMaxIDRBlock
+	}
+	flush := st.rsCount >= kMax || header.Marker
+	if header.Marker {
+		st.frameActive = false
+	}
+	if !flush {
+		return nil
+	}
+	m := f.rsParityCount(st.frameIDR, st.rsCount, st.framePkts, len(payload), header.Marker)
+	if m <= 0 {
+		st.resetRS()
+		return nil
+	}
+	msgs := st.marshalRS(m)
+	st.resetRS()
+	return msgs
+}
+
+func (st *fecStream) marshalRS(m int) [][]byte {
+	k := st.rsCount
+	if k <= 0 || k > hostio.RSMaxData || m <= 0 || m > hostio.RSMaxParity || st.rsMaxPayload <= 0 {
+		return nil
+	}
+	shardLen := hostio.FECRSMetaLen + st.rsMaxPayload
+	shards := st.rsShards[:k]
+	out := make([][]byte, m)
+	for p := 0; p < m; p++ {
+		msg := make([]byte, hostio.FECRSHeaderLen+shardLen)
+		msg[0] = hostio.FECVersionRS
+		msg[1] = byte(k)
+		msg[2] = byte(m)
+		msg[3] = byte(p)
+		binary.BigEndian.PutUint16(msg[4:6], st.rsBaseSeq)
+		binary.BigEndian.PutUint32(msg[6:10], st.ssrc)
+		binary.BigEndian.PutUint16(msg[10:12], uint16(st.rsMaxPayload))
+		hostio.RSEncodeParity(msg[hostio.FECRSHeaderLen:], shards, p)
+		out[p] = msg
+	}
+	return out
+}
+
+func (st *fecStream) resetRS() {
+	st.rsCount = 0
+	st.rsMaxPayload = 0
+}
+
 func (f *fecSender) processPacket(st *fecStream, header *rtp.Header, payload []byte) []byte {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -274,6 +526,7 @@ func (f *fecSender) processPacket(st *fecStream, header *rtp.Header, payload []b
 		st.hasMaxSeq = false
 		st.frameActive = false
 		st.resetGroup()
+		st.resetRS()
 	}
 	// Ignore NACK retransmissions on the same media SSRC (older sequence numbers)
 	// so they never disrupt an in-progress XOR group.

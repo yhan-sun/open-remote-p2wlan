@@ -32,6 +32,10 @@ void main() {
       expect(html, contains("bridge('screenReady'"));
       expect(html, isNot(contains('/*SCRIPTS*/')));
       expect(html, isNot(contains('<script src=')));
+      expect(html, isNot(contains(RegExp(r'\bstatic\s*\{'))));
+      expect(html, isNot(contains('inset:4px')));
+      expect(html, isNot(contains("el('screen').replaceChildren()")));
+      expect(html, contains('Element.prototype.replaceChildren'));
       expect(
         RegExp('</script>', caseSensitive: false).allMatches(html).length,
         1,

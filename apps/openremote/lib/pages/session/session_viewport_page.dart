@@ -268,6 +268,7 @@ class SessionViewportPageState extends State<SessionViewportPage> {
         if (_menuMounted != shown) setState(() => _menuMounted = shown);
       },
       onPictureFocusRequested: () => _canvasKey.currentState?.focusCanvas(),
+      onPointerLockRequested: () => _canvasKey.currentState?.lockPointer(),
       onExit: () => unawaited(
         widget.client.dispatch(SessionCommand.disconnect()),
       ),

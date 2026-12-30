@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,21 +66,12 @@ func (b *broker) invalidateAdminCache() {
 	b.adminCache.mu.Unlock()
 }
 
-// countAccounts counts user JSON files with a single ReadDir, avoiding opening
-// thousands of files on every 5-second overview refresh.
+// countAccounts returns the cached user record count, refreshing from disk at
+// most once per authCacheTTL so overview polls and sign-ups do not scan users/.
 func (s *AccountStore) countAccounts() (int, error) {
-	entries, err := os.ReadDir(filepath.Join(s.directory, "users"))
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.IsDir() && strings.HasSuffix(name, ".json") && !strings.HasPrefix(name, ".") {
-			n++
-		}
-	}
-	return n, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.countAccountsLocked()
 }
 
 // loadAdminSnapshot loads account and device metadata from disk. For larger

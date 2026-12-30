@@ -24,19 +24,45 @@ const codecAttribute = "a=x-openremote-codecs:"
 // unordered, zero-retransmit PR-SCTP data channel FECChannel only when both
 // sides support the scheme.
 const (
-	fecAttribute = "a=x-openremote-fec:"
-	FECChannel   = "fec-v1"
-	FECXOR1      = "xor1"
-	FECHeaderLen = 16
-	FECVersion   = 1
+	fecAttribute      = "a=x-openremote-fec:"
+	fecRTPAttribute   = "a=x-openremote-fec-rtp:"
+	FECChannel        = "fec-v1"
+	FECXOR1           = "xor1"
+	FECRTPRS1         = "rs1"
+	FECRTPPayloadType = 122
+	FECHeaderLen      = 16
+	FECVersion        = 1
+	FECVersionRS      = 2
+	FECRSHeaderLen    = 12
+	FECRSMetaLen      = 8
 )
 
 // AdvertiseFEC adds a=x-openremote-fec:<scheme> to a session description after t=.
 func AdvertiseFEC(sdp, scheme string) string {
-	if scheme == "" {
+	return advertiseAttr(sdp, fecAttribute, scheme)
+}
+
+// AdvertisedFEC reads what AdvertiseFEC added (empty string if absent).
+func AdvertisedFEC(sdp string) string {
+	return advertisedAttr(sdp, fecAttribute)
+}
+
+// AdvertiseRTPFEC adds a=x-openremote-fec-rtp:<scheme> after t=. Older hosts
+// ignore this line and continue to match AdvertiseFEC (xor1 on fec-v1).
+func AdvertiseRTPFEC(sdp, scheme string) string {
+	return advertiseAttr(sdp, fecRTPAttribute, scheme)
+}
+
+// AdvertisedRTPFEC reads what AdvertiseRTPFEC added (empty string if absent).
+func AdvertisedRTPFEC(sdp string) string {
+	return advertisedAttr(sdp, fecRTPAttribute)
+}
+
+func advertiseAttr(sdp, attr, value string) string {
+	if value == "" {
 		return sdp
 	}
-	line := fecAttribute + scheme + "\r\n"
+	line := attr + value + "\r\n"
 	if i := strings.Index(sdp, "\nt="); i >= 0 {
 		if end := strings.Index(sdp[i+1:], "\n"); end >= 0 {
 			at := i + 1 + end + 1
@@ -46,10 +72,9 @@ func AdvertiseFEC(sdp, scheme string) string {
 	return sdp
 }
 
-// AdvertisedFEC reads what AdvertiseFEC added (empty string if absent).
-func AdvertisedFEC(sdp string) string {
+func advertisedAttr(sdp, attr string) string {
 	for _, line := range strings.Split(sdp, "\n") {
-		if rest, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), fecAttribute); ok {
+		if rest, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), attr); ok {
 			return strings.TrimSpace(strings.ToLower(rest))
 		}
 	}

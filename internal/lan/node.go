@@ -94,33 +94,34 @@ type identity struct {
 	token string
 }
 type node struct {
-	replies     map[string]chan json.RawMessage
-	ctx         context.Context
-	self        Device
-	cert        tls.Certificate
-	hostToken   string
-	mu          sync.Mutex
-	address     map[string]string
-	seenAt      map[string]time.Time
-	peers       map[string]identity
-	visible     bool
-	refused     map[string]time.Time // by address, since a key is free to change
-	active      map[net.Conn]string
-	pending     map[string]chan bool
-	pairSlot    chan struct{}
-	lastPrompt  time.Time
-	usage       string
-	desktop     *desktopSession
-	switching   bool
-	workers     map[string]chan *worker
-	terminals   map[string]chan *worker
-	automatic   map[string]bool
-	outMu       sync.Mutex
-	send        func(event)
-	allowed     func(net.IP) bool
-	routable    func(net.IP) bool
-	internet    func(net.IP) bool
-	public      publicGate
+	loginOnly  bool // Listener policy is immutable, even during pairing.
+	replies    map[string]chan json.RawMessage
+	ctx        context.Context
+	self       Device
+	cert       tls.Certificate
+	hostToken  string
+	mu         sync.Mutex
+	address    map[string]string
+	seenAt     map[string]time.Time
+	peers      map[string]identity
+	visible    bool
+	refused    map[string]time.Time // by address, since a key is free to change
+	active     map[net.Conn]string
+	pending    map[string]chan bool
+	pairSlot   chan struct{}
+	lastPrompt time.Time
+	usage      string
+	desktop    *desktopSession
+	switching  bool
+	workers    map[string]chan *worker
+	terminals  map[string]chan *worker
+	automatic  map[string]bool
+	outMu      sync.Mutex
+	send       func(event)
+	allowed    func(net.IP) bool
+	routable   func(net.IP) bool
+	internet   func(net.IP) bool
+	public     publicGate
 	trustMu     sync.Mutex
 	p2wlanNets  []*net.IPNet
 	p2wlanPeers map[string]bool
@@ -208,7 +209,7 @@ func routable(ip net.IP) bool {
 // must survive a restart. Derive the port from the installation key.
 func listenLAN(pin string) (net.Listener, error) {
 	if key, err := hex.DecodeString(pin); err == nil && len(key) >= 2 {
-		port := 40000 + int(binary.BigEndian.Uint16(key))%9000
+		port := lanPort(key)
 		if l, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port)); err == nil {
 			return l, nil
 		}
@@ -414,6 +415,9 @@ func (n *node) serve(c net.Conn) error {
 		self := n.self
 		if !local && !trusted {
 			self.Name = "OpenRemote"
+		}
+		if n.loginOnly && !loginRequest(h, trusted, n.open()) {
+			return errDenied
 		}
 		switch h.Kind {
 		case "probe", "pair":

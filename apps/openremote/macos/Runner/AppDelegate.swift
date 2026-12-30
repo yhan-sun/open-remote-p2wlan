@@ -4,12 +4,16 @@
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
 import Cocoa
+import Carbon.HIToolbox
 import FlutterMacOS
 import openremote_native
 
 @main
 class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   private let preferences = MacAppPreferences()
+  // FlutterAppDelegate's mainFlutterWindow outlet is weak. A login launch
+  // has no ordered window for AppKit to retain on the app's behalf.
+  private var retainedMainWindow: NSWindow?
   private var channel: FlutterMethodChannel?
   private var statusItem: NSStatusItem?
   private var showItem: NSMenuItem?
@@ -27,14 +31,28 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   private var quitDeadline: TimeInterval = 0
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
+    // The registration status also applies to manual launches. Only the
+    // initial open-application event tells us why this process was started.
+    let loginLaunch = Self.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent)
     mainFlutterWindow?.delegate = self
     installStatusItem()
     updateAppChrome()
     preferences.start()
-    super.applicationDidFinishLaunching(notification)
+    // FlutterAppDelegate only implements applicationWillFinishLaunching.
+    if !loginLaunch {
+      mainFlutterWindow?.makeKeyAndOrderFront(nil)
+    }
   }
 
-  func attach(to controller: FlutterViewController) {
+  static func isLoginLaunch(_ event: NSAppleEventDescriptor?) -> Bool {
+    guard let event, event.eventClass == kCoreEventClass, event.eventID == kAEOpenApplication else {
+      return false
+    }
+    return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+  }
+
+  func attach(to controller: FlutterViewController, window: NSWindow) {
+    retainedMainWindow = window
     let channel = FlutterMethodChannel(
       name: "openremote/macos_app", binaryMessenger: controller.engine.binaryMessenger)
     self.channel = channel

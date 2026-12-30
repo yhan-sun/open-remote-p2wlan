@@ -135,6 +135,129 @@ void main() {
       expect(_sent(p, [('Tab', true), ('Tab', false)]), ['+Tab', '-Tab']);
     });
 
+    test('Windows keeps Shift/Ctrl/Alt exceptions local when modifiers arrive via systemMods', () {
+      final s = KeyboardSettings()
+        ..exceptions.addAll(const [
+          KeyCombo(KeyMods.shift, 'Semicolon'),
+          KeyCombo(KeyMods.ctrl, 'Escape'),
+          KeyCombo(KeyMods.alt, 'Tab'),
+        ]);
+      final p = _pipe(viewer: 'windows', settings: s);
+      expect(p.handle('Semicolon', down: true, passthrough: true, systemMods: KeyMods.shift), isA<KeepLocal>());
+      expect(p.handle('Semicolon', down: false), isA<KeepLocal>());
+      expect(p.handle('Escape', down: true, passthrough: true, systemMods: KeyMods.ctrl), isA<KeepLocal>());
+      expect(p.handle('Escape', down: false), isA<KeepLocal>());
+      expect(p.handle('Tab', down: true, passthrough: true, systemMods: KeyMods.alt), isA<KeepLocal>());
+      expect(p.handle('Tab', down: false), isA<KeepLocal>());
+      expect(p.mods, 0);
+      expect(_sent(p, [('Semicolon', true), ('Semicolon', false)], passthrough: true), ['+Semicolon', '-Semicolon']);
+    });
+
+    test('Windows restores exact left/right modifiers from sideMods and absorbs delayed key-down', () {
+      final p = _pipe(viewer: 'windows', host: 'windows');
+      final restored = p.restoreWindowsModifiers(
+        systemMods: KeyMods.shift,
+        systemSideMods: KeySideMods.shiftRight,
+        passthrough: true,
+      );
+      expect(restored.map((k) => '${k.down ? '+' : '-'}${k.code}'), ['+ShiftRight']);
+      expect(p.mods, KeyMods.shift);
+
+      // Delayed Flutter WM_KEYDOWN for ShiftRight is absorbed without duplicate send.
+      expect(p.handle('ShiftRight', down: true, passthrough: true), isA<DropKey>());
+      // Normal Flutter WM_KEYUP releases ShiftRight cleanly.
+      final up = p.handle('ShiftRight', down: false, passthrough: true);
+      expect(up, isA<SendKey>());
+      expect((up as SendKey).code, 'ShiftRight');
+      expect(up.down, isFalse);
+      expect(p.mods, 0);
+    });
+
+    test('Windows falls back to Left modifier when sideMods and hardwareSideMods are both absent', () {
+      final p = _pipe(viewer: 'windows', host: 'windows');
+      final restored = p.restoreWindowsModifiers(
+        systemMods: KeyMods.shift,
+        passthrough: true,
+      );
+      expect(restored.map((k) => k.code), ['ShiftLeft']);
+      expect(p.handle('ShiftLeft', down: true, passthrough: true), isA<DropKey>());
+      final up = p.handle('ShiftLeft', down: false, passthrough: true) as SendKey;
+      expect((up.code, up.down), ('ShiftLeft', false));
+    });
+
+    test('Windows maps restored Ctrl to Meta for macOS host and sets remoteCommandHeld', () {
+      final s = KeyboardSettings()..toMac[KeyRole.control] = KeyRole.meta;
+      final p = _pipe(viewer: 'windows', host: 'macos', settings: s);
+      final restored = p.restoreWindowsModifiers(
+        systemMods: KeyMods.ctrl,
+        systemSideMods: KeySideMods.controlRight,
+        passthrough: true,
+      );
+      expect(restored.map((k) => '${k.down ? '+' : '-'}${k.code}'), ['+MetaRight']);
+      expect(p.remoteCommandHeld, isTrue);
+      expect(p.handle('ControlRight', down: true, passthrough: true), isA<DropKey>());
+      final up = p.handle('ControlRight', down: false, passthrough: true) as SendKey;
+      expect((up.code, up.down), ('MetaRight', false));
+      expect(p.remoteCommandHeld, isFalse);
+    });
+
+    test('Windows releases stale modifiers when hook reports them up and drops late Flutter key-up', () {
+      final p = _pipe(viewer: 'windows', host: 'windows');
+      p.restoreWindowsModifiers(
+        systemMods: KeyMods.shift | KeyMods.ctrl,
+        systemSideMods: KeySideMods.shiftLeft | KeySideMods.controlLeft,
+        passthrough: true,
+      );
+      // Both released according to next hooked key (e.g. fast key-up race or dropped pre-focus up).
+      final stale = p.releaseStaleWindowsModifiers(systemMods: 0, systemSideMods: 0);
+      expect(stale.map((k) => '${k.down ? '+' : '-'}${k.code}'), ['-ControlLeft', '-ShiftLeft']);
+      expect(p.mods, 0);
+
+      // Delayed Flutter KeyUpEvents do not double-release.
+      expect(p.handle('ShiftLeft', down: false), isA<DropKey>());
+      expect(p.handle('ControlLeft', down: false), isA<DropKey>());
+
+      // Subsequent normal press/release works cleanly (never stuck).
+      expect(_sent(p, [('ShiftLeft', true), ('ShiftLeft', false)]), ['+ShiftLeft', '-ShiftLeft']);
+    });
+
+    test('Windows handles ShiftLeft to ShiftRight handoff and non-Windows is unaffected', () {
+      final win = _pipe(viewer: 'windows', host: 'windows');
+      win.handle('ShiftLeft', down: true, passthrough: true);
+      final stale = win.releaseStaleWindowsModifiers(
+        systemMods: KeyMods.shift,
+        systemSideMods: KeySideMods.shiftRight,
+      );
+      expect(stale.map((k) => '${k.down ? '+' : '-'}${k.code}'), ['-ShiftLeft']);
+      final restored = win.restoreWindowsModifiers(
+        systemMods: KeyMods.shift,
+        systemSideMods: KeySideMods.shiftRight,
+        passthrough: true,
+      );
+      expect(restored.map((k) => '${k.down ? '+' : '-'}${k.code}'), ['+ShiftRight']);
+      // Delayed key-up for ShiftLeft is dropped while ShiftRight stays held.
+      expect(win.handle('ShiftLeft', down: false), isA<DropKey>());
+      expect(win.mods, KeyMods.shift);
+
+      final mac = _pipe(viewer: 'macos', host: 'windows');
+      mac.handle('ShiftLeft', down: true, passthrough: true);
+      expect(mac.releaseStaleWindowsModifiers(systemMods: 0, systemSideMods: 0), isEmpty);
+      expect(mac.restoreWindowsModifiers(systemMods: KeyMods.ctrl, systemSideMods: KeySideMods.controlLeft), isEmpty);
+      expect(mac.mods, KeyMods.shift);
+    });
+
+    test('KeySideMods.toMods maps all left and right bits', () {
+      expect(KeySideMods.toMods(0), 0);
+      expect(KeySideMods.toMods(KeySideMods.controlRight), KeyMods.ctrl);
+      expect(KeySideMods.toMods(KeySideMods.altLeft), KeyMods.alt);
+      expect(KeySideMods.toMods(KeySideMods.shiftRight), KeyMods.shift);
+      expect(KeySideMods.toMods(KeySideMods.metaLeft), KeyMods.meta);
+      expect(
+        KeySideMods.toMods(KeySideMods.controlLeft | KeySideMods.shiftRight),
+        KeyMods.ctrl | KeyMods.shift,
+      );
+    });
+
     test('remote copy/paste modifier follows the mapping and the host', () {
       final s = KeyboardSettings()..toWindows[KeyRole.meta] = KeyRole.control;
       final win = _pipe(settings: s);

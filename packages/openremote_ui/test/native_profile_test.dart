@@ -106,6 +106,57 @@ void main() {
     expect(find.byType(BackdropFilter), findsNothing);
   });
 
+  testWidgets('glass provides transparent Material and plain text style above Scaffold', (tester) async {
+    Future<void> check(ORPlatformProfile profile, {required bool popover}) async {
+      late TextStyle inherited;
+      late Material? ancestorMaterial;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ORTheme.build(brightness: Brightness.light),
+          builder: (_, child) => ORPlatformScope(
+            profile: profile,
+            child: Stack(
+              children: [
+                child!,
+                Center(
+                  child: popover
+                      ? ORGlass.popover(
+                          child: Builder(
+                            builder: (context) {
+                              inherited = DefaultTextStyle.of(context).style;
+                              ancestorMaterial = context.findAncestorWidgetOfExactType<Material>();
+                              return const Text('浮层提示');
+                            },
+                          ),
+                        )
+                      : ORGlass(
+                          child: Builder(
+                            builder: (context) {
+                              inherited = DefaultTextStyle.of(context).style;
+                              ancestorMaterial = context.findAncestorWidgetOfExactType<Material>();
+                              return const Text('浮层提示');
+                            },
+                          ),
+                        ),
+                ),
+              ],
+            ),
+          ),
+          home: const SizedBox.shrink(),
+        ),
+      );
+      expect(ancestorMaterial?.type, MaterialType.transparency);
+      expect(inherited.decoration, TextDecoration.none);
+      final colors = ORColors.light(ORAccent.blue);
+      expect(inherited.color, colors.textPrimary);
+    }
+
+    final mica = ORPlatformProfile.forHost(ORHost.windows11);
+    await check(mica, popover: true);
+    await check(mica, popover: false);
+    await check(mica.withNativeBackdrop(true), popover: false);
+  });
+
   testWidgets('on-accent button keeps dark text in dark mode', (tester) async {
     await tester.pumpWidget(MaterialApp(
       theme: ORTheme.build(brightness: Brightness.dark),

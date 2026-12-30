@@ -161,6 +161,17 @@ String connectionText(S s, String detail) {
 /// Connecting again cannot help until the user signs in.
 bool signInExpired(String? error) => error?.contains('账号登录已失效') ?? false;
 
+/// Whether a failed relay-only attempt can meaningfully retry on an automatic
+/// route (allowing direct LAN/P2P connections).
+bool canRetryAutomaticRoute(String? error) => const {
+  '服务器未配置可用的 TURN 中转',
+  '服务器已禁用中继',
+  '当前账号不允许使用中继',
+  '信令服务器不支持指定安全中转',
+  '没有找到可用的直连或中继路径',
+  '未找到可用的直连或中继路径',
+}.contains(error);
+
 String connectionMessage(String detail) {
   if (detail.startsWith(_hostError) || detail.startsWith('Remote host error: ')) {
     final raw = detail.startsWith(_hostError)
@@ -171,7 +182,7 @@ String connectionMessage(String detail) {
   if (detail == 'No interactive desktop is available') {
     return '被控端没有可用的桌面，请先在电脑上登录';
   }
-  if (detail.contains('TURN 中转')) return '服务器没有开启中转，请关闭“优先使用中转线路”后重试';
+  if (detail.contains('TURN 中转')) return '服务器没有开启中转，请关闭“仅使用中转线路”后重试';
   if (signInExpired(detail)) return '登录已失效，请重新登录';
   if (detail.contains('证书')) return '无法验证服务器证书，请检查服务器地址和系统时间';
   if (detail == '设备不存在或已离线') return '设备不在线，请确认它已开机并打开 OpenRemote';

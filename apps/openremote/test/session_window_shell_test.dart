@@ -21,6 +21,71 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
+  testWidgets('child waits for remote mouse mode even if IPC state follows menu dismissal', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 900);
+    addTearDown(tester.view.reset);
+    final shared = SessionSharedState(sessionId: 'mouse', isLive: true);
+    final commands = <SessionCommand>[];
+    final hub = SessionIpcHub(
+      sessionId: shared.sessionId,
+      readShared: () => shared,
+      readViewport: (_) => null,
+      onCommand: (command) async => commands.add(command),
+    );
+    final (server, child) = InMemoryIpcTransport.pair();
+    hub.registerViewport('display:1', server);
+    final client = IpcSessionClient(
+      sessionId: shared.sessionId, viewportId: 'display:1',
+      kind: ViewportKind.display, slot: 1, epoch: 1, transport: child,
+    );
+    addTearDown(() {
+      hub.unregisterViewport('display:1');
+      client.dispose();
+    });
+    await client.connect();
+    var captures = 0;
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      supportedLocales: const [Locale('zh')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      theme: ORTheme.build(brightness: Brightness.dark),
+      home: Scaffold(body: SessionWindowShell(
+        client: client, initialMenuOpen: true,
+        onPointerLockRequested: () => captures++,
+        videoBuilder: (_, _, _, _) => const ColoredBox(color: Colors.black),
+      )),
+    ));
+    Future<void> select() async {
+      final shell = tester.state<SessionWindowShellState>(find.byType(SessionWindowShell));
+      shell.setMenuOpen(true);
+      await tester.pumpAndSettle();
+      for (final label in ['外设', '鼠标模式', '使用被控端鼠标']) {
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+    }
+    await select();
+    expect(commands.singleWhere((c) => c.name == 'cmd.setLocalCursor').args['local'], isFalse);
+    expect(captures, 0);
+    expect(find.text('使用被控端鼠标'), findsNothing);
+    await hub.broadcastShared(shared.copyWith(localCursor: false));
+    await tester.pumpAndSettle();
+    expect(captures, 1);
+    await hub.broadcastShared(shared);
+    await hub.broadcastShared(shared.copyWith(localCursor: false));
+    await tester.pumpAndSettle();
+    expect(captures, 1, reason: 'A change from another window must never capture');
+
+    await hub.broadcastShared(shared);
+    await tester.pumpAndSettle();
+    await select();
+    await tester.pump(const Duration(seconds: 2));
+    await hub.broadcastShared(shared.copyWith(localCursor: false));
+    await tester.pumpAndSettle();
+    expect(captures, 1, reason: 'An expired selection must not recapture the pointer');
+  }, variant: TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows}));
+
   testWidgets('SessionWindowShell renders identical 46px toolbar, shared network overlay, independent stats, and fullscreen floating ball across main and IPC child', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1280, 720);

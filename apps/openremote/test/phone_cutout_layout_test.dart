@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_app/pages/phone_session.dart';
+import 'package:openremote_app/pages/session/remote_models.dart';
+import 'package:openremote_app/pages/session/virtual_display_presets.dart';
 import 'package:openremote_native/openremote_native.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -21,6 +23,7 @@ void main() {
   Future<void> pumpSession(
     WidgetTester tester, {
     required Size size,
+    Size? displaySize,
     required FakeViewPadding viewPadding,
     FakeViewPadding? padding,
     bool landscape = false,
@@ -31,6 +34,9 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
+    // A tablet's display stays large when its app window shrinks.
+    tester.view.display.size = displaySize ?? size;
+    addTearDown(tester.view.display.resetSize);
     tester.view.viewPadding = viewPadding;
     tester.view.padding = padding ?? viewPadding;
     addTearDown(tester.view.reset);
@@ -38,7 +44,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: ORTheme.build(brightness: Brightness.dark),
-        home: PhoneSessionPage(deviceName: 'Cutout Test', landscape: landscape),
+        // A new device must not inherit the previous session's orientation.
+        home: PhoneSessionPage(
+          key: ValueKey((platform, size, landscape)),
+          deviceName: 'Cutout Test',
+          landscape: landscape,
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -285,7 +296,7 @@ void main() {
   );
 
   testWidgets(
-    'portrait avoids top cutout and keeps bottom dock above bottom safe area',
+    'portrait avoids top cutout and floats bottom dock over full-height viewport',
     (tester) async {
       await pumpSession(
         tester,
@@ -309,10 +320,129 @@ void main() {
       expect(viewport.left, 0);
       expect(viewport.right, portraitPhone.width);
       expect(viewport.top, 59);
-      expect(viewport.bottom, lessThanOrEqualTo(dock.top + 0.5));
+      expect(viewport.bottom, portraitPhone.height);
       expect(dock.bottom, portraitPhone.height);
       expect(dock.height, closeTo(68 + 34, 0.5));
       expect(opsButton.bottom, lessThanOrEqualTo(portraitPhone.height - 34));
+
+      // Hiding the bottom dock slides it offscreen without resizing the viewport.
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ORSessionDock),
+          matching: find.byIcon(AppIcons.doubleArrowDown),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final viewportHidden = tester.getRect(
+        find.byKey(const ValueKey('phone-session-viewport')),
+      );
+      expect(viewportHidden, viewport);
+    },
+  );
+
+  testWidgets(
+    'portrait virtual display matching cutout-aware local ratio fills viewport edge-to-edge',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      SharedPreferences.setMockInitialValues({});
+      const logicalPhone = Size(402, 874);
+      tester.view.physicalSize = const Size(1206, 2622);
+      tester.view.devicePixelRatio = 3.0;
+      const padding = FakeViewPadding(top: 59 * 3, bottom: 34 * 3);
+      tester.view.viewPadding = padding;
+      tester.view.padding = padding;
+      addTearDown(tester.view.reset);
+
+      const channel = MethodChannel('openremote_native/remote');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'viewerStart'
+            ? {'id': 'portrait-fill', 'textureId': 1}
+            : null,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ORTheme.build(brightness: Brightness.dark),
+          home: const PhoneSessionPage(
+            deviceName: 'Mac',
+            landscape: false,
+            remote: RemoteTarget(
+              server: 'https://relay.example.com',
+              token: 'test',
+              source: 'source',
+              target: 'mac',
+              platform: 'macos',
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      Future<void> emit(Map<String, Object?> event) async {
+        await messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            MethodCall('viewerEvent', {'id': 'portrait-fill', 'event': event}),
+          ),
+          (_) {},
+        );
+        await tester.pump();
+      }
+
+      // Local cutout-aware ratio on iPhone 16 Pro (402x874 @ 3x, top cutout 59pt).
+      final local = VirtualDeviceCatalog.detect(
+        logicalSize: logicalPhone,
+        devicePixelRatio: 3,
+        platform: TargetPlatform.iOS,
+        physicalScreenPixels: const Size(1206, 2622),
+        obstructionInsets: const EdgeInsets.only(top: 59),
+      );
+      final plan = VirtualResolutionPlan.build(
+        aspect: local.aspect,
+        scalePercent: 200,
+        targetPixels: local.physicalPixels,
+      );
+      final target = plan.tiers[plan.sharpestIndex!].pixels;
+      expect(target, const Size(1206, 2446));
+
+      await emit({'kind': 'connected'});
+      await emit({
+        'kind': 'video-size',
+        'width': target.width.toInt(),
+        'height': target.height.toInt(),
+      });
+      // Let the 520 ms picture entrance animation settle to 1.0x.
+      await tester.pump(const Duration(seconds: 1));
+
+      final viewport = tester.getRect(
+        find.byKey(const ValueKey('phone-session-viewport')),
+      );
+      final texture = tester.getRect(find.byType(Texture));
+      expect(viewport, const Rect.fromLTRB(0, 59, 402, 874));
+      expect(texture.left, closeTo(viewport.left, 1.0));
+      expect(texture.right, closeTo(viewport.right, 1.0));
+      expect(texture.top, closeTo(viewport.top, 1.0));
+      expect(texture.bottom, closeTo(viewport.bottom, 1.0));
+
+      // Turn avoidObstructions OFF and match full physical panel 1206x2622.
+      await toggleAvoidObstructionsViaUi(tester);
+      await emit({'kind': 'video-size', 'width': 1206, 'height': 2622});
+      await tester.pump();
+      final fullViewport = tester.getRect(
+        find.byKey(const ValueKey('phone-session-viewport')),
+      );
+      final fullTexture = tester.getRect(find.byType(Texture));
+      expect(fullViewport, const Rect.fromLTRB(0, 0, 402, 874));
+      expect(fullTexture.left, closeTo(0, 1.0));
+      expect(fullTexture.right, closeTo(402, 1.0));
+      expect(fullTexture.top, closeTo(0, 1.0));
+      expect(fullTexture.bottom, closeTo(874, 1.0));
+
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
@@ -347,6 +477,8 @@ void main() {
       expect(viewport.right, landscapePhone.width);
       expect(viewport.top, 0);
       expect(viewport.bottom, landscapePhone.height);
+      expect(dock.top, 0);
+      expect(dock.bottom, landscapePhone.height);
       // Right dock stays inside the right safe area so Dynamic Island never covers it.
       expect(dock.right, landscapePhone.width - 59);
     },
@@ -403,14 +535,16 @@ void main() {
     },
   );
 
-  for (final (name, size, radius, panelWidth) in [
-    ('phone', landscapePhone, BorderRadius.zero, 310.0),
-    ('tablet', landscapeIPad, BorderRadius.circular(28), 360.0),
+  for (final (name, size, display, radius, panelWidth) in [
+    ('phone', landscapePhone, landscapePhone, BorderRadius.zero, 310.0),
+    ('compact tablet window', landscapePhone, landscapeIPad, BorderRadius.zero, 310.0),
+    ('tablet', landscapeIPad, landscapeIPad, BorderRadius.circular(28), 360.0),
   ]) {
     testWidgets('landscape $name uses its own dock shape and panel width', (tester) async {
       await pumpSession(
         tester,
         size: size,
+        displaySize: display,
         viewPadding: FakeViewPadding.zero,
         landscape: true,
       );
@@ -419,12 +553,20 @@ void main() {
         find.descendant(of: dock, matching: find.byType(ORSessionGlass)),
       );
       expect(glass.borderRadius, radius);
+      final bounds = tester.getRect(dock);
+      if (radius == BorderRadius.zero) {
+        expect(bounds.top, 0);
+        expect(bounds.bottom, size.height);
+      } else {
+        expect(bounds.height, 5 * 68.0);
+        expect(bounds.center.dy, size.height / 2);
+      }
       await tester.tap(find.descendant(of: dock, matching: find.byIcon(AppIcons.tune)));
       await tester.pumpAndSettle();
       final panel = find.byKey(const ValueKey('operations-side'));
       expect(tester.getSize(panel).width, panelWidth);
       // A floating tablet panel keeps clear of the dock and the screen edges.
-      final gap = name == 'tablet' ? ORSpace.md : 0.0;
+      final gap = radius == BorderRadius.zero ? 0.0 : ORSpace.md;
       final panelRect = tester.getRect(panel);
       expect(tester.getRect(dock).left - panelRect.right, gap);
       expect(panelRect.top, gap);
@@ -613,14 +755,20 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byIcon(Icons.monitor_heart_outlined));
         await tester.pumpAndSettle();
-        // Close panel
-        await tester.tap(
-          find.descendant(
-            of: find.byType(ORSessionDock),
-            matching: find.byIcon(AppIcons.tune),
-          ),
-        );
+        // In portrait the sheet covers the toolbar. Dismiss the sheet route.
+        final sheet = find.byType(BottomSheet);
+        if (sheet.evaluate().isNotEmpty) {
+          Navigator.of(tester.element(sheet)).pop();
+        } else {
+          await tester.tap(
+            find.descendant(
+              of: find.byType(ORSessionDock),
+              matching: find.byIcon(AppIcons.tune),
+            ),
+          );
+        }
         await tester.pumpAndSettle();
+        expect(sheet, findsNothing);
       }
 
       // 1. Landscape with left cutout (Android/iPhone): flush to left cutout, 4 pt from top.

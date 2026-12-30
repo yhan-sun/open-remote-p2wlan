@@ -12,6 +12,7 @@ enum _SessionPanel {
   virtualDisplayCreate,
   stream,
   streamResolution,
+  streamFpsLimit,
   codec,
   localDecode,
   bitrate,
@@ -49,7 +50,7 @@ enum _SessionPanel {
   };
 
   _SessionPanel get parent => switch (this) {
-    streamResolution || codec || localDecode || bitrate => stream,
+    streamResolution || streamFpsLimit || codec || localDecode || bitrate => stream,
     virtualDisplayCreate || resolution || refreshRate || displayScale => display,
     peripheralsKeyboard || peripheralsMouse || peripheralsGamepad => peripherals,
     gamepadTest || gamepadControls => peripheralsGamepad,
@@ -64,6 +65,7 @@ enum _SessionPanel {
     virtualDisplayCreate => s.addVirtualDisplay,
     stream => s.quality,
     streamResolution => s.streamResolution,
+    streamFpsLimit => s.streamFpsLimit,
     codec => s.videoCodec,
     localDecode => s.localDecoding,
     bitrate => s.bitrate,
@@ -359,6 +361,18 @@ class _OperationsSheet extends StatelessWidget {
   );
 
   Widget _buildPanel(BuildContext context) {
+    // Only dismiss this sheet. A dialog or a different route may be on top
+    // when the remote host ends the session.
+    if (!side && session._sessionEnded) {
+      final sheet = ModalRoute.of(context);
+      if (sheet != null && sheet.isCurrent) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (context.mounted && session.mounted && sheet.isCurrent && session._sessionEnded) {
+            sheet.navigator?.pop();
+          }
+        });
+      }
+    }
     final s = S.of(context);
     final t = context.or.text;
     final c = context.or.colors;
@@ -554,6 +568,18 @@ class _OperationsSheet extends StatelessWidget {
       );
     }
 
+    Widget unlockRow(String title, IconData icon, String status) {
+      final compact = status == s.twoFactorOn || status == s.twoFactorOff;
+      return row(
+        title,
+        icon: icon,
+        text: compact ? status : null,
+        detail: compact ? null : status,
+        enabled: controlsEnabled,
+        onTap: () => session._unlock.show(context),
+      );
+    }
+
     Widget toggle(
       String title,
       bool value,
@@ -696,16 +722,18 @@ class _OperationsSheet extends StatelessWidget {
                   ),
                   child: Row(
                     children: [
+                      // The shield fills 20 of its 24 design units. At 16
+                      // its visible height matches the 14-point label.
                       Icon(
                         Icons.shield_rounded,
                         color: securityColor,
-                        size: 24,
+                        size: 16,
                       ),
                       const SizedBox(width: ORSpace.sm),
                       Expanded(
                         child: Text(
                           securityLabel,
-                          style: t.headline.copyWith(
+                          style: t.bodyStrong.copyWith(
                             color: m.needsAttention
                                 ? securityColor
                                 : Colors.white,
@@ -1024,7 +1052,8 @@ class _OperationsSheet extends StatelessWidget {
         VirtualDisplayEditor(
           creating: true,
           darkGlass: true,
-          controllerDisplay: detectControllerDisplay(context),
+          controllerDisplay: session._controllerDisplay(context),
+          initialScalePercent: displays.rememberedVirtualScale(),
           supportedScales: displays.supportedVirtualScales(),
           recommendedScale: displays.recommendedVirtualScale(),
           isWindowsHost: !displays.mac,
@@ -1040,9 +1069,20 @@ class _OperationsSheet extends StatelessWidget {
         group([
           row(
             s.streamResolution,
-            detail: streamResolutionLabel(streamLimit, s, current: hudStats.size),
+            detail: streamResolutionLabel(
+              streamLimit,
+              s,
+              current: hudStats.size,
+              screen: desktopSize,
+            ),
             enabled: stats.formatReady,
             onTap: () => open(_SessionPanel.streamResolution),
+          ),
+          row(
+            s.streamFpsLimit,
+            text: streamFpsLabel(m.streamFpsLimit, s),
+            enabled: stats.formatReady,
+            onTap: () => open(_SessionPanel.streamFpsLimit),
           ),
           row(
             s.bitrate,
@@ -1164,11 +1204,27 @@ class _OperationsSheet extends StatelessWidget {
             }),
           ]),
       ],
+      _SessionPanel.streamFpsLimit => [
+        group([
+          for (final fps in [null, ...streamFpsLimits])
+            row(
+              streamFpsLabel(fps, s),
+              selected: m.streamFpsLimit == fps,
+              onTap: () {
+                m.updateOptions(() => m.streamFpsLimit = fps);
+                open(panel.parent);
+              },
+            ),
+        ]),
+        Text(s.streamFpsHint, style: t.caption.copyWith(color: _Glass.secondary)),
+      ],
       _SessionPanel.streamResolution => [
         group([
           for (final limit in [null, ...streamMenuChoices(desktopSize, stats)])
             row(
-              limit == null ? autoResolution : resolutionLabel(limit),
+              limit == null
+                  ? autoResolution
+                  : resolutionLabel(streamDisplaySize(limit, desktopSize)),
               selected: streamLimit == limit,
               enabled: limit == null || streamSelectable(limit, stats),
               detail: limit == null ? null : streamDisabledReason(limit, stats, s),
@@ -1280,11 +1336,15 @@ class _OperationsSheet extends StatelessWidget {
           VirtualDisplayEditor(
             creating: false,
             darkGlass: true,
-            controllerDisplay: detectControllerDisplay(context),
+            controllerDisplay: session._controllerDisplay(context),
             initialPixels: desktopSize,
             initialScalePercent: displays.mac
-                ? (display.systemScale ?? 100)
-                : (display.scale ?? display.recommendedScale),
+                ? (display.systemScale ??
+                    displays.rememberedVirtualScale(display) ??
+                    100)
+                : (display.scale ??
+                    displays.rememberedVirtualScale(display) ??
+                    display.recommendedScale),
             supportedScales: displays.supportedVirtualScales(display),
             recommendedScale: displays.recommendedVirtualScale(display),
             isWindowsHost: !displays.mac,
@@ -1305,7 +1365,7 @@ class _OperationsSheet extends StatelessWidget {
           PhysicalResolutionPreviewEditor(
             choices: displayResolutions,
             currentPixels: desktopSize,
-            controllerDisplay: detectControllerDisplay(context),
+            controllerDisplay: session._controllerDisplay(context),
             darkGlass: true,
             onApply: (choice) async {
               final applied = await displays.chooseResolution(
@@ -1355,20 +1415,16 @@ class _OperationsSheet extends StatelessWidget {
           group([row(securityAvailability, icon: Icons.info_outline)]),
         if (session._unlock.applicable)
           group([
-            row(
+            unlockRow(
               s.autoUnlock,
-              icon: Icons.lock_open_outlined,
-              text: session._unlock.label(s),
-              enabled: controlsEnabled,
-              onTap: () => session._unlock.show(context),
+              Icons.lock_open_outlined,
+              session._unlock.label(s),
             ),
             if (session._unlock.offersVerification)
-              row(
+              unlockRow(
                 s.twoFactor,
-                icon: Icons.fingerprint,
-                text: session._unlock.verificationLabel(s),
-                enabled: controlsEnabled,
-                onTap: () => session._unlock.show(context),
+                Icons.fingerprint,
+                session._unlock.verificationLabel(s),
               ),
           ]),
         group([

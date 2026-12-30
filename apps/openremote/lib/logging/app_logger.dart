@@ -41,9 +41,20 @@ class AppLogger with WidgetsBindingObserver {
     log('start');
   }
 
+  static const _errorEvents = {
+    'session_error',
+    'prefs_corrupt',
+    'prefs_write_failed',
+    'prefs_state_error',
+  };
+
   static void log(String event, [Map<String, Object> kv = const {}]) {
     if (!_started) return;
-    DiagnosticIO.instance.event(event, kv, error: event == 'session_error');
+    DiagnosticIO.instance.event(
+      event,
+      kv,
+      error: _errorEvents.contains(event),
+    );
   }
 
   @override

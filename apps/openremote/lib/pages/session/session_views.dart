@@ -291,6 +291,7 @@ class _SessionViewState extends State<SessionEngineView> {
               securityOverride: session.security,
               unlockOverride: session.unlock,
               onPictureFocusRequested: () => canvas.currentState?.focusCanvas(),
+              onPointerLockRequested: () => canvas.currentState?.lockPointer(),
               trailing: const ORWindowCaptionButtons(maximize: true),
               hdrFloatingBallKey: ball,
               hdrNetworkOverlayKey: network,

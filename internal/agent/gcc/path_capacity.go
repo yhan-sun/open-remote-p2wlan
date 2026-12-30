@@ -25,13 +25,13 @@ func SendSideBWEPathCapacity(limit func() int) Option {
 // PathReport separates permission for clean direct bursts from evidence
 // of congestion. Random loss alone grants neither.
 type PathReport struct {
-	BurstLimited                                   bool
-	Media, Clean, Pressure, Rising, ProbeConfirmed bool
-	AckBps, LossBP                                 int
+	BurstLimited                                              bool
+	Media, Clean, Pressure, Congested, Rising, ProbeConfirmed bool
+	AckBps, LossBP                                            int
 }
 
 type pathStats struct {
-	pressure, rising, confirmed                                                                 bool
+	pressure, congested, rising, confirmed                                                      bool
 	media, clean                                                                                bool
 	ackBytes, ackBps, mediaRaises                                                               int
 	reports, acks, loss, trials, proofs, proof, raises, probeCuts, lossCuts, delayCuts, expired int
@@ -65,6 +65,8 @@ func (w *deliveryWindow) sample(now time.Time, end cc.Acknowledgment, total int)
 
 type pathCapacity struct {
 	evidence     pathEvidence
+	hint         delayHint
+	rebased      bool
 	dropBound    bool // require a fresh bandwidth proof before optimistic media raises
 	guard        burstGuard
 	paceUntil    time.Time
@@ -92,6 +94,64 @@ type pathCapacity struct {
 	invalid, used                             bool
 }
 
+// An all-lost report has no arrival timestamp. It must invalidate the
+// throughput proof, but forgetting the offset entirely makes every later
+// packet look queued until transit returns to the old baseline. Remember
+// only the last validated offset on this path, never its bitrate.
+type delayHint struct {
+	step time.Duration
+	at   time.Time
+}
+
+func (h delayHint) queueAboveStep(transit, extraRTT time.Duration) bool {
+	return h.step > 0 && transit > h.step+10*time.Millisecond && extraRTT > 2*h.step+10*time.Millisecond
+}
+
+func (r *pathCapacity) recallDelay(now time.Time, transit, extraRTT time.Duration, media bool) {
+	s := &r.evidence
+	if r.relay || r.dropBound || s.severe || (media && transit < 15*time.Millisecond) || now.Sub(r.hint.at) > 10*time.Second {
+		r.hint = delayHint{}
+	}
+	if r.relay || r.dropBound || s.severe || !media {
+		return
+	}
+	if s.calibrated && s.step > 0 && s.verified.After(r.hint.at) && now.Sub(s.verified) <= 500*time.Millisecond {
+		r.hint = delayHint{s.step, s.verified}
+	}
+	step := r.hint.step
+	if step == 0 || s.step != 0 || (transit-step).Abs() > 5*time.Millisecond ||
+		extraRTT < 2*step-max(8*time.Millisecond, step/2) || extraRTT > 2*step+40*time.Millisecond {
+		return
+	}
+	// Re-enter the normal step check. It still needs a new backoff,
+	// 350 ms of stable timing and a new media delivery window.
+	s.step, s.since, s.near = step, now, now
+	s.calibrated = false
+	s.corroborated, s.deliveredAt, s.verified, s.resumeUntil = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+}
+
+// A long-lived symmetric propagation step can outlive the delivery window.
+// Once a direct path has both a probe and sustained media evidence, adopt
+// the lower edge once per path. Do not ratchet it up on subsequent queues.
+// Only replace the clocks. A higher rate still requires new delivery/probes.
+func (r *pathCapacity) adoptDelay(now time.Time, fastest cc.Acknowledgment, transit, extraRTT time.Duration) {
+	s := &r.evidence
+	if r.rebased || r.relay || r.dropBound || r.guard.rate != 0 || r.stats.proofs == 0 ||
+		!s.calibrated || !s.recentDelivery || s.severe || !s.near.Equal(now) ||
+		now.Sub(s.since) < 1500*time.Millisecond || now.Sub(s.verified) > 300*time.Millisecond ||
+		now.Sub(r.lastCut) < 400*time.Millisecond || r.lastProof.Before(s.since) ||
+		r.lossBP < 200 || r.lossBP > 2200 || (transit-s.step).Abs() > 3*time.Millisecond ||
+		(extraRTT-2*s.step).Abs() > 10*time.Millisecond {
+		return
+	}
+	r.rebased = true
+	r.anchor = fastest
+	r.anchor.Arrival = r.anchor.Arrival.Add(s.step-transit)
+	r.base += min(2*s.step, extraRTT)
+	r.evidence, r.hint = pathEvidence{}, delayHint{}
+	r.pressureSince = time.Time{}
+}
+
 // A path change can add a fixed propagation delay in both directions.
 // Keep the initial backoff. Do not treat a stable offset as fresh queue
 // growth on every report. This never grants a probe or clean-path credit.
@@ -112,7 +172,19 @@ type pathEvidence struct {
 func (s *pathEvidence) resume(now time.Time, forward time.Duration, media bool) {
 	old := *s
 	*s = pathEvidence{}
-	if !media || old.severe || old.last.IsZero() || now.Sub(old.last) >= 1500*time.Millisecond {
+	if !media || old.severe || old.last.IsZero() {
+		return
+	}
+	if now.Sub(old.last) >= 1500*time.Millisecond {
+		// A quiet desktop pause (e.g. >1.5 s between clicks while probes keep
+		// the timing anchor alive) must not grant immediate hold credit, but
+		// re-seed the previously calibrated step candidate if forward delay
+		// stayed on the same plateau so resuming media can re-verify instead
+		// of permanently locking out step detection.
+		if old.calibrated && old.step > 0 && now.Sub(old.last) <= 15*time.Second &&
+			(forward-old.step).Abs() <= 5*time.Millisecond {
+			s.step, s.since, s.calibrated = old.step, now, true
+		}
 		return
 	}
 	if old.step == 0 {
@@ -132,6 +204,17 @@ func (s *pathEvidence) resume(now time.Time, forward time.Duration, media bool) 
 	if expires := old.verified.Add(1500 * time.Millisecond); expires.Before(s.resumeUntil) {
 		s.resumeUntil = expires
 	}
+}
+
+// Transit is the difference between clocks at the two endpoints. Allow
+// up to 100 ppm positive skew after calibration, capped at 4 ms in total.
+// Never walk the reference upward or infer capacity from a stale sample.
+func (s *pathEvidence) skewAllowance(now time.Time) time.Duration {
+	if !s.calibrated || s.severe || s.since.IsZero() ||
+		now.Sub(s.corroborated) > 300*time.Millisecond || now.Sub(s.verified) > 500*time.Millisecond {
+		return 0
+	}
+	return min(4*time.Millisecond, max(0, now.Sub(s.since))/10000)
 }
 
 func (s *pathEvidence) observe(now time.Time, forward time.Duration, packets, lost int, direct bool) {
@@ -170,7 +253,7 @@ func (s *pathEvidence) observe(now time.Time, forward time.Duration, packets, lo
 			s.calibrated && forward >= 18*time.Millisecond && s.step-forward <= 5*time.Millisecond) {
 			s.step = forward
 		}
-		if (forward - s.step).Abs() <= 5*time.Millisecond {
+		if forward >= s.step-5*time.Millisecond && forward <= s.step+5*time.Millisecond+s.skewAllowance(now) {
 			s.near = now
 		}
 		left := forward < 15*time.Millisecond || forward < s.step-5*time.Millisecond
@@ -233,6 +316,15 @@ func (s *pathEvidence) limited(now time.Time, delivered, rate int) bool {
 	}
 	s.packets, s.lost = 0, 0
 	return confirmed
+}
+
+// Sparse feedback can include the receiver's timer in the RTT. Only
+// defer a delay cut on an already calibrated and freshly verified step.
+// This does not grant a throughput proof or renew delivery timestamps.
+func (s *pathEvidence) holdSparseCut(now time.Time, extraRTT time.Duration, lossBP int) bool {
+	return s.near.Equal(now) && s.sparseDelivery && !s.recentDelivery &&
+		!s.verified.IsZero() && now.Sub(s.verified) <= 1500*time.Millisecond &&
+		extraRTT <= 2*s.step+100*time.Millisecond && lossBP <= 2200
 }
 
 func (r *pathCapacity) markProof(now time.Time) {
@@ -380,6 +472,11 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 			if r.relay {
 				// Allow a small jitter/TWCC quantization cushion on internet TURN hops.
 				stretchLimit += time.Millisecond
+			} else if depSpan >= 20*time.Millisecond {
+				// Direct low/mid-rate probes span >=20 ms to absorb 10 ms shaper/Wi-Fi
+				// scheduling ticks; allow a bounded 5 ms tick-boundary cushion so quantized
+				// links do not trigger false probeCuts below true capacity.
+				stretchLimit += 5 * time.Millisecond
 			}
 			stretched = arrSpan > stretchLimit
 		}
@@ -442,14 +539,29 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 	if now.Sub(r.deliveredAt) > 300*time.Millisecond {
 		freshDelivery = 0
 	}
-	if media && validRTT && !r.relay && !limited && !r.evidence.severe && r.lossBP <= 2500 &&
-		transit <= r.evidence.step+15*time.Millisecond && r.evidence.stable(now, r.lastCut, rtt-r.base, freshDelivery, r.rate) {
+	r.recallDelay(now, transit, rtt-r.base, media && validRTT)
+	extraRTT := rtt - r.base
+	stepHeld := media && validRTT && !r.relay && !limited && !r.evidence.severe && r.lossBP <= 2500 &&
+		transit <= r.evidence.step+15*time.Millisecond && r.evidence.stable(now, r.lastCut, extraRTT, freshDelivery, r.rate)
+	if stepHeld {
 		// Bounded jitter on a corroborated step is not new forward
 		// pressure. Keep the raw offset for clean-path and probe gating.
 		queued, rising, lossPressure = false, false, false
 	}
 	r.stats.rising, r.stats.confirmed = rising, false
 	r.stats.pressure = queued || rising || lossPressure
+	// A calibrated propagation step that stays flat (<= step+5 ms) and
+	// bidirectional during a brief reverse-path TWCC feedback gap is not
+	// bottleneck congestion: keep conservative bitrate backoff from queued,
+	// but do not trip congested and suppress FEC for 2 s.
+	flatStep := media && validRTT && !r.relay && !limited && !r.evidence.severe && !rising &&
+		r.evidence.calibrated && r.evidence.step > 0 &&
+		transit <= r.evidence.step+5*time.Millisecond+r.evidence.skewAllowance(now) &&
+		extraRTT >= 2*r.evidence.step-max(8*time.Millisecond, r.evidence.step/2)
+	// True bottleneck congestion requires actual queue build-up, severe
+	// delivery-bound loss, or relay loss pressure—not non-congested direct
+	// random loss alone.
+	r.stats.congested = (queued && !flatStep) || rising || limited || (r.relay && lossPressure)
 	proofWindow := 1500 * time.Millisecond
 	if r.recovering {
 		proofWindow = 4000 * time.Millisecond
@@ -459,18 +571,21 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 		r.markProof(now)
 	}
 	cleanProbe := lost == 0 && !hold
-	randomLossProbe := !r.relay && r.lossBP <= 2500 && !stretched && proof >= r.rate*3/4 && r.pressureSince.IsZero() && !queued
+	randomLossProbe := !r.relay && r.lossBP <= 2500 && !stretched && proof >= r.rate*3/4 && (r.pressureSince.IsZero() || stepHeld) && !queued
 	if queued || lossPressure {
 		r.invalid, r.slowTrial = true, false
-		if now.Sub(r.lastCut) >= 250*time.Millisecond && r.rate > floor {
+		holdSparse := flatStep && !lossPressure && !stretched && r.evidence.holdSparseCut(now, extraRTT, r.lossBP)
+		if !holdSparse && now.Sub(r.lastCut) >= 250*time.Millisecond && r.rate > floor {
 			if limited {
 				r.dropBound = true
 				r.rate = min(r.rate, r.delivered)
 				r.stats.lossCuts++
-			} else if lossPressure {
+			} else if lossPressure && !(queued && rising && r.hint.queueAboveStep(transit, extraRTT)) {
 				r.rate = int(int64(r.rate) * int64(20000-r.lossBP) / 20000)
 				r.stats.lossCuts++
 			} else {
+				// If both clocks show sustained growth above the offset,
+				// apply the queue backoff even with concurrent loss.
 				r.rate = r.rate * 3 / 4
 				if transit > 100*time.Millisecond {
 					r.rate /= 2
@@ -536,6 +651,7 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 	// ordinary delivery after active probing has stopped.
 	r.stats.media = media
 	r.stats.pressure = r.stats.pressure || r.stats.probeCuts != previousCuts
+	r.stats.congested = r.stats.congested || r.stats.probeCuts != previousCuts
 	transitRising := media && transit > 5*time.Millisecond && transit > previousDelay+2*time.Millisecond
 	r.stats.clean = lost == 0 && !hold && !queued && r.stats.probeCuts == previousCuts &&
 		(!media || !transitRising && r.pressureSince.IsZero())
@@ -557,7 +673,11 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 		r.rate = r.guard.limit(now, acks, r.rate, proof, cleanProbe && !stretched && !r.invalid && !r.stats.pressure)
 		if before == 0 && r.guard.rate > 0 {
 			r.stats.pressure = true
+			r.stats.congested = true
 		}
+	}
+	if stepHeld && !stretched && !growing {
+		r.adoptDelay(now, fastest, transit, extraRTT)
 	}
 	r.rate = min(limit, max(380000, r.rate))
 	return r.rate
@@ -629,7 +749,7 @@ func (e *SendSideBWE) updateCapacity(now time.Time, rtt time.Duration, acks []cc
 	next := e.capacity.update(now, rtt, acks, min(limit, e.maxBitrate))
 	if listener, ok := e.pacer.(interface{ OnPathReport(time.Time, PathReport) }); ok {
 		st := e.capacity.stats
-		listener.OnPathReport(now, PathReport{BurstLimited: e.capacity.paceBursts(now), Media: st.media, Clean: st.clean, Pressure: st.pressure, Rising: st.rising, ProbeConfirmed: st.confirmed, AckBps: st.ackBps, LossBP: e.capacity.lossBP})
+		listener.OnPathReport(now, PathReport{BurstLimited: e.capacity.paceBursts(now), Media: st.media, Clean: st.clean, Pressure: st.pressure, Congested: st.congested, Rising: st.rising, ProbeConfirmed: st.confirmed, AckBps: st.ackBps, LossBP: e.capacity.lossBP})
 	}
 	if next != e.latestBitrate {
 		e.latestBitrate = next

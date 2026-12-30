@@ -98,7 +98,11 @@ func (s *hostSession) handleDisplayCommand(data []byte) error {
 			if len(message) == 0 || len(message) > 300 {
 				message = "显示器不可用，请刷新后重试"
 			}
-			s.rejectDisplayChange(screen.ID, message, "")
+			status := ""
+			if screen.Status == "preload-on-reconnect" && s.displayPending.Kind == "config" && s.displayPending.Width > 0 && s.displayPending.Height > 0 {
+				status = screen.Status
+			}
+			s.rejectDisplayChange(screen.ID, message, status)
 		}
 	}
 	return nil

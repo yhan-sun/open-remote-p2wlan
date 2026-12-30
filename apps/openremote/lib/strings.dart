@@ -156,28 +156,26 @@ class S {
   String get lanSearching => _t('正在搜索附近的设备…', 'Searching for nearby devices…');
   String get macPairingService => _t('局域网无人值守', 'Unattended LAN access');
   String get macPairingHint => _t(
-    '由本机服务保管配对密钥，避免启动时等待钥匙串授权',
-    'Use a local service to avoid keychain prompts at startup.',
+    '本机服务已保管配对密钥，连接仍遵循原有的审批设置。',
+    'The local service holds the pairing key. Your approval settings still apply.',
   );
-  String get macPairingInstall => _t(
-    '安装需要管理员允许，系统可能要求读取一次现有配对密钥。服务会在本机保存一份仅 root 可读的副本，保留钥匙串原件和现有配对。下次启动应用后生效。若要在登录 Mac 后自动待连，请在「设置 → 通用」打开「开机自启动」。',
-    'Installation requires administrator approval and may prompt once for your pairing key. The service saves a local copy readable only by root. The keychain original and pairings stay intact. Applies on next launch. To accept connections automatically after you sign in to your Mac, enable Launch at login in Settings → General.',
+  String get macPairingAdmin => _t(
+    '为局域网无人值守安装本机服务，保留钥匙串原件并保存仅管理员可读的密钥副本',
+    'Install the LAN service with a root-only copy of the pairing key. Keep the keychain original.',
   );
-  String get macPairingRestore => _t(
-    '先验证钥匙串中的原密钥。下次启动改回钥匙串，可能需要再次授权。服务与副本仍保留。',
-    'Verify the original key and use the keychain on next launch. Prompts may return. The service and its copy remain installed.',
+  String get macPairingPending => _t(
+    '完成系统授权后，启动时无需再读取配对钥匙串。已有配对会保留。',
+    'Finish authorization to avoid keychain prompts at startup. Existing pairings are kept.',
   );
-  String get macPairingAdmin => _t('安装局域网配对密钥服务', 'Install the LAN pairing service');
-  String get macPairingEnable => _t('启用', 'Enable');
-  String get macPairingRestoreButton => _t('改回钥匙串', 'Use keychain');
-  String get macPairingSaved => _t('已保存，下次启动生效', 'Saved. Takes effect on next launch.');
-  String get macPairingFailed => _t(
-    '未切换存储方式，请检查服务和钥匙串授权',
-    'Storage unchanged. Check the service and keychain access.',
+  String get macPairingAuthorize => _t('完成授权', 'Authorize');
+  String get macPairingSearch => _t(
+    '请完成下方的系统授权。也可以重新搜索，本次使用钥匙串。',
+    'Authorize the service below or search again to use the keychain this time.',
   );
+  String get macPairingSaved => _t('已授权，下次启动生效', 'Authorized. Applies on next launch.');
   String get macPairingUnavailable => _t(
-    '配对服务暂不可用，正在自动重试。也可手动改回钥匙串。',
-    'Pairing service unavailable. Retrying automatically. You can also switch back to the keychain.',
+    '配对服务暂不可用，正在自动重试。',
+    'Pairing service unavailable. Retrying automatically.',
   );
   String get lanSearchHint => _t(
     '请在同一局域网的被控端打开开源远控',
@@ -1030,7 +1028,11 @@ class S {
   String get proxyAddressHint => _t('例如 127.0.0.1:7890', 'e.g. 127.0.0.1:7890');
   String get proxyInvalid => _t('请输入有效的 host:port 代理地址', 'Enter a valid host:port proxy address');
   String get saveFailed => _t('保存设置失败，请重试', 'Could not save settings, try again');
-  String get preferRelay => _t('优先使用中转线路', 'Prefer relay');
+  String get preferRelay => _t('仅使用中转线路', 'Always use relay');
+  String get preferRelayHint => _t(
+    '开启后跳过局域网和 P2P 直连，仅通过服务器中继连接；若服务器未开启或禁止中继将无法连接。',
+    'Skips LAN and P2P direct routes and connects only through the server relay. Connections fail if the server has no relay or disallows it.',
+  );
   String get done => _t('完成', 'Done');
   // Devices
   String get addOtherDevices => _t('添加你的其他设备', 'Add your other devices');
@@ -1099,6 +1101,10 @@ class S {
   String get connFailed => _t('连接失败，请检查网络和服务器地址', 'Connection failed. Check the network and server address');
   String get connectionDetail => _t('详情', 'Details');
   String get connectionDetailTitle => _t('连接详情', 'Connection details');
+  String get webViewerUnsupported => _t(
+    '网页端暂不支持远程桌面画面，请使用桌面端或手机端 App 连接',
+    "Remote desktop viewing isn't supported in the browser yet. Use the desktop or mobile app instead.",
+  );
   String get copyConnectionDiagnostics =>
       _t('复制连接诊断', 'Copy connection diagnostics');
   String get connectionDiagnosticsCopied =>
@@ -1537,7 +1543,7 @@ class S {
   );
   String get localMouse => _t('使用主控端鼠标', 'Use local cursor');
   String get localMouseHint => _t(
-    '使用绝对坐标，本机鼠标自由进出窗口，适合日常办公。',
+    '使用绝对坐标，鼠标可自由进出窗口，适合办公。',
     'Sends absolute position; cursor moves freely across windows.',
   );
   String get mouseLocked => _t('鼠标已锁定', 'Mouse locked');
@@ -1546,6 +1552,7 @@ class S {
   String get releasePointer => _t('释放', 'to release');
   String get clickOrPress => _t('点击画面或按', 'Click or press');
   String get clickOrPressAfterUnlock => _t('已解锁，点击画面或按', 'Unlocked · Click or');
+  String get lockFailedRetry => _t('未能锁定，点画面或按', 'Lock failed · Click or');
   String get lockPointer => _t('锁定鼠标', 'to lock');
   String get relockPointer => _t('锁定', 'to lock');
   String get enableViewMode => _t('启用观看模式', 'Enable view-only');
@@ -1825,6 +1832,11 @@ class S {
   );
   String get systemScaling => _t('系统缩放', 'System scaling');
   String get streamResolution => _t('分辨率', 'Resolution');
+  String get streamFpsLimit => _t('帧率上限', 'Frame rate limit');
+  String get streamFpsHint => _t(
+    '只限制串流帧率，网络不佳时仍会自动降帧。显示器刷新率保持不变。',
+    'Limits the stream only. Frame rate can still drop on poor connections. Display refresh rate stays unchanged.',
+  );
   String automaticResolution(String size) => _t('自动（当前 $size）', 'Auto (current $size)');
   String currentStreamResolution(String setting, String size) =>
       _t('$setting（当前 $size）', '$setting (current $size)');
@@ -1880,8 +1892,16 @@ class S {
   String get virtualCreateReloadAction => _t('创建（可能短暂断开）', 'Create (brief disconnect)');
   String get virtualApplyReloadAction => _t('应用（可能短暂断开）', 'Apply (brief disconnect)');
   String get virtualWindowsReloadWarning => _t(
-    '该自定义尺寸未预置，在 Windows 上应用需重载虚拟屏，画面会短暂断开后恢复。',
-    'This custom size is not preloaded; applying it on Windows reloads the virtual display and briefly disconnects the stream.',
+    '此尺寸未预置。Windows 可能需要重载虚拟屏或重新连接。旧版被控端可能不支持。',
+    'This size is not preloaded. Windows may need to reload the display or reconnect. Older hosts may not support it.',
+  );
+  String get virtualReconnectRequired => _t(
+    '请断开并重新连接，再选择此分辨率。',
+    'Disconnect and reconnect, then select this resolution again.',
+  );
+  String get virtualSizeUnavailable => _t(
+    '被控端尚未提供此分辨率，请选择已预置的尺寸。',
+    'This resolution is unavailable on the host. Choose a preloaded size.',
   );
   String get virtualConfigureTitle => _t('虚拟屏比例与分辨率', 'Virtual display setup');
   String get virtualAdjustDisplay => _t('按比例 / 机型调整…', 'Ratio & device setup…');
@@ -1996,6 +2016,7 @@ class S {
     'Smoothness may be reduced for this session',
   );
   String get useH264 => _t('改用 H.264', 'Use H.264');
+  String get useSoftwareDecode => _t('软解 (CPU)', 'Software (CPU)');
   String get decodeFailed => _t('本机无法解码画面', 'This device cannot decode the picture');
   String get decodeFailedReconnect => _t('请重新连接后再试', 'Reconnect and try again');
   String get decodeFailedSoftware => _t(
@@ -2035,7 +2056,10 @@ class S {
     '被控端远控服务暂未就绪，请重试。',
     'The remote-control service is still unavailable. Try reconnecting.',
   );
-  String get relayReconnect => _t('切换线路会重新连接本次会话。', 'Changing the route reconnects this session.');
+  String get relayReconnect => _t(
+    '开启后仅通过服务器中继连接，切换线路会重新连接本次会话。',
+    'Connects only through the server relay when enabled. Changing the route reconnects this session.',
+  );
   String get forwardHardware => _t('转发外接键盘和鼠标', 'Forward hardware keyboard and mouse');
   String get noneConnected => _t('未连接', 'None connected');
   String get operationUnavailable => _t('当前会话不支持此操作', 'Unavailable in this session');

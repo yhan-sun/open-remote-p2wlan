@@ -258,22 +258,38 @@ class DecodeNotice {
     );
   }
 
-  void failed(BuildContext context, RemoteStats stats, VoidCallback useH264) {
+  void failed(
+    BuildContext context,
+    RemoteStats stats,
+    VoidCallback useH264, {
+    VoidCallback? useSoftware,
+  }) {
     final s = S.of(context);
     final offered = stats.codec != 'h264' && stats.codecOptions.containsKey('h264');
     final software =
         VideoChoice.supportsSoftwareDecode && _software != true;
+    final offerSoftware = software && useSoftware != null;
     _remove = showSessionHint(
       context,
       s.decodeFailed,
       kind: SessionHintKind.error,
-      tip: offered
+      tip: offered || offerSoftware
           ? null
           : software
           ? s.decodeFailedSoftware
           : s.decodeFailedReconnect,
-      actionLabel: offered ? s.useH264 : null,
-      onAction: offered ? useH264 : null,
+      actionLabel: offered
+          ? s.useH264
+          : offerSoftware
+          ? s.useSoftwareDecode
+          : null,
+      onAction: offered
+          ? useH264
+          : offerSoftware
+          ? useSoftware
+          : null,
+      secondaryActionLabel: offered && offerSoftware ? s.useSoftwareDecode : null,
+      onSecondaryAction: offered && offerSoftware ? useSoftware : null,
       hold: const Duration(seconds: 15),
     );
   }

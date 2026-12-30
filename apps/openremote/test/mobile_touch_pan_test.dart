@@ -76,6 +76,8 @@ Future<_TouchPanHarness> _pumpTouchSession(
   addTearDown(() => debugDefaultTargetPlatformOverride = null);
   tester.view.physicalSize = viewportSize;
   tester.view.devicePixelRatio = 1.0;
+  tester.view.display.size = viewportSize;
+  addTearDown(tester.view.display.resetSize);
   addTearDown(tester.view.reset);
 
   final messenger = tester.binding.defaultBinaryMessenger;
@@ -104,9 +106,9 @@ Future<_TouchPanHarness> _pumpTouchSession(
   await tester.pumpWidget(
     MaterialApp(
       theme: ORTheme.build(brightness: Brightness.dark),
-      home: const PhoneSessionPage(
+      home: PhoneSessionPage(
         deviceName: 'Remote Windows',
-        landscape: true,
+        landscape: viewportSize.width > viewportSize.height,
         remote: _windowsHost,
       ),
     ),
@@ -130,6 +132,111 @@ Offset _expectedNormalized(Offset point, Rect picture) => Offset(
 );
 
 void main() {
+  for (final (device, size, padding) in const [
+    ('tablet', Size(1194, 834), FakeViewPadding.zero),
+    ('phone', Size(852, 393), FakeViewPadding(right: 44)),
+  ]) {
+    testWidgets(
+      '$device taps around the dock dismiss controls without remote clicks',
+      (tester) async {
+        tester.view.viewPadding = padding;
+        tester.view.padding = padding;
+        final h = await _pumpTouchSession(tester, viewportSize: size);
+        final dock = find.byType(ORSessionDock);
+        final ops = find.descendant(
+          of: dock,
+          matching: find.byIcon(AppIcons.tune),
+        );
+        bool isOpen() => tester.widget<ORSessionDock>(dock).items.first.active;
+        final rail = tester.getRect(dock);
+        final points = padding.right > 0
+            ? [Offset(rail.right + padding.right / 2, 100)]
+            : [
+                rail.topCenter - const Offset(0, 32),
+                rail.bottomCenter + const Offset(0, 32),
+              ];
+        for (final point in [...points, tester.getCenter(ops)]) {
+          await tester.tap(ops);
+          await tester.pumpAndSettle();
+          expect(isOpen(), isTrue);
+          h.inputs.clear();
+          await tester.tapAt(point);
+          await tester.pumpAndSettle();
+          expect(h.ofKind('click'), isEmpty, reason: 'tap at $point');
+          expect(isOpen(), isFalse, reason: 'tap at $point');
+        }
+
+        // Closing the panel must also release its input barrier.
+        await tester.tapAt(h.pictureRect.center);
+        await tester.pumpAndSettle();
+        expect(h.ofKind('click').map((e) => e['down']), [true, false]);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  for (final size in const [Size(852, 393), Size(393, 852)]) {
+    testWidgets('disconnect with controls open leaves retry tappable at $size', (
+      tester,
+    ) async {
+      final h = await _pumpTouchSession(tester, viewportSize: size);
+      final s = S.of(tester.element(find.byType(PhoneSessionPage)));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ORSessionDock),
+          matching: find.byIcon(AppIcons.tune),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final panel = find.byKey(const ValueKey('session-panel-controls'));
+      expect(panel.hitTestable(), findsOneWidget);
+      await h.viewerEvent({'kind': 'error', 'errorCode': 'host_closed'});
+      await tester.pumpAndSettle();
+      expect(panel.hitTestable(), findsNothing);
+      expect(find.text(s.remoteDisplayReconnect).hitTestable(), findsOneWidget);
+      expect(find.text(s.exitSession).hitTestable(), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('a minimized remote window yields to the disconnect screen', (
+    tester,
+  ) async {
+    final h = await _pumpTouchSession(tester);
+    final s = S.of(tester.element(find.byType(PhoneSessionPage)));
+    await h.viewerEvent({
+      'kind': 'window-state',
+      'available': true,
+      'streams': [
+        {
+          'slot': 1,
+          'epoch': 1,
+          'windowId': 42,
+          'pid': 10,
+          'appName': 'Editor',
+          'width': 900,
+          'height': 600,
+          'minimized': true,
+          'state': 'streaming',
+        },
+      ],
+      'textures': {'1': 42},
+    });
+    await tester.pumpAndSettle();
+    final open = find.text(s.windowOpenAction).hitTestable();
+    expect(open, findsOneWidget);
+    final center = tester.getCenter(open).dx;
+    final bar = find.byKey(const ValueKey('phone-window-bar'));
+    final expected = tester.getCenter(bar).dx;
+    await h.viewerEvent({'kind': 'ended'});
+    await tester.pumpAndSettle();
+    expect(open, findsNothing);
+    expect(bar, findsNothing);
+    expect(find.text(s.remoteDisplayReconnect).hitTestable(), findsOneWidget);
+    expect(center, closeTo(expected, 0.1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'touch mode keeps direct drag at 1.0x, pans on single-finger drag when zoomed, and long-press drags remote left button',
     (tester) async {

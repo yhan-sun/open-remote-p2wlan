@@ -3,6 +3,8 @@
 // See LICENSE and NOTICE (GPLv3 section 7(b) attribution). No warranty.
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_client/openremote_client.dart';
 
@@ -10,6 +12,15 @@ import '../../strings.dart';
 import 'color_diagnostics.dart';
 
 const sessionFrameRates = [30, 60, 75, 90, 120, 144, 165, 188, 200, 240];
+
+// Same tiers as hostio.ValidStreamFPS. Lower caps must not alter the
+// platform display's refresh-rate selection.
+const streamFpsLimits = [15, 30, 45, 60, 75, 90, 120, 144, 165, 188, 200, 240];
+
+int? readStreamFpsLimit(Object? value) =>
+    value is int && streamFpsLimits.contains(value) ? value : null;
+
+String streamFpsLabel(int? limit, S s) => limit == null ? s.auto : '$limit FPS';
 
 /// Frame rate a phone session starts with: the highest of [sessionFrameRates]
 /// the display can show ([screenRefreshRate], 0 when unknown), at least 60.
@@ -98,7 +109,7 @@ Map<Size, int>? readStreamModes(Object? rows) {
     final size = Size((row['width'] as int).toDouble(), (row['height'] as int).toDouble());
     final fps = row['fps'] as int;
     if (modes.containsKey(size) || !validPixelStream(size) ||
-        !const [15, 45, ...sessionFrameRates].contains(fps)) {
+        !streamFpsLimits.contains(fps)) {
       return null;
     }
     modes[size] = fps;
@@ -111,17 +122,51 @@ List<Map<String, int>>? writeStreamModes(Map<Size, int>? modes) => modes == null
     {'width': entry.key.width.toInt(), 'height': entry.key.height.toInt(), 'fps': entry.value},
 ];
 
+Size fittedStreamSize(Size screen, Size limit) {
+  if (screen.width <= 0 ||
+      screen.height <= 0 ||
+      limit.width <= 0 ||
+      limit.height <= 0) {
+    return screen;
+  }
+  final scale = math.min(
+    1.0,
+    math.min(limit.width / screen.width, limit.height / screen.height),
+  );
+  final width = math.max(2, (screen.width * scale).floor() & ~1);
+  final height = math.max(2, (screen.height * scale).floor() & ~1);
+  return Size(width.toDouble(), height.toDouble());
+}
+
+Size streamDisplaySize(Size choice, Size? screen) =>
+    screen == null || experimentalStreamSize(choice)
+    ? choice
+    : fittedStreamSize(screen, choice);
+
 List<Size> streamResolutionChoices(Size? screen, bool extendedSizes, {Map<Size, int>? modes}) {
   if (screen == null) return const [];
-  return [
-    for (final size in extendedSizes ? _streamLimits : _legacyStreamLimits)
-      if ((screen.width < screen.height ? size.flipped : size) case final oriented
-          when oriented.width <= screen.width && oriented.height <= screen.height)
-        oriented,
-    if (extendedSizes && modes != null)
-      for (final size in modes.keys)
-        if (size.width <= screen.width && size.height <= screen.height) size,
-  ];
+  final portrait = screen.width < screen.height;
+  final choices = <Size>[];
+  Size? lastFitted;
+  for (final size in extendedSizes ? _streamLimits : _legacyStreamLimits) {
+    final oriented = portrait ? size.flipped : size;
+    final fitted = fittedStreamSize(screen, oriented);
+    if (lastFitted != null &&
+        fitted.width <= lastFitted.width &&
+        fitted.height <= lastFitted.height) {
+      continue;
+    }
+    choices.add(oriented);
+    lastFitted = fitted;
+  }
+  if (extendedSizes && modes != null) {
+    for (final size in modes.keys) {
+      if (size.width <= screen.width && size.height <= screen.height) {
+        choices.add(size);
+      }
+    }
+  }
+  return choices;
 }
 
 /// A peer that did not negotiate modes gets exactly the legacy menu.
@@ -189,37 +234,36 @@ StreamFormat preferredStreamFormat({
   required bool extendedSizes,
   Map<Size, int>? modes,
   required int fps,
+  int? fpsLimit,
 }) {
   final fixed = effectiveStreamResolution(saved, streamResolutionChoices(screen, extendedSizes, modes: modes));
   final size = fixed ?? RemoteStats.original;
   final portrait = screen != null && screen.width < screen.height;
+  final ceiling = fpsLimit != null && fpsLimit < fps ? fpsLimit : fps;
+  final modeFps = fixed == null ? null : modes?[fixed];
   return (
     limit: extendedSizes
         ? (portrait && fixed == null ? size.flipped : size)
         : (size.width < size.height ? size.flipped : size),
-    fps: fixed != null && modes?[fixed] != null && modes![fixed]! < fps ? modes[fixed]! : fps,
+    fps: modeFps != null && modeFps < ceiling ? modeFps : ceiling,
     fixedSize: fixed != null,
   );
 }
 
-const _streamFallbackFrameRates = [45, 15];
 
 int streamDisplayFrameRate(int localLimit, int? remoteMilliHz) {
   if (remoteMilliHz == null || remoteMilliHz <= 0 || remoteMilliHz >= localLimit * 1000 - 500) {
     return localLimit;
   }
-  final rates = [...sessionFrameRates.reversed, ..._streamFallbackFrameRates]
-    ..sort((a, b) => b.compareTo(a));
-  return rates.firstWhere(
-    (rate) => rate * 1000 <= remoteMilliHz + 500,
-    orElse: () => 15,
-  );
+  return streamFpsLimits.reversed
+      .firstWhere((rate) => rate * 1000 <= remoteMilliHz + 500, orElse: () => 15);
 }
 
-String streamResolutionLabel(Size? fixed, S s, {Size? current}) {
+String streamResolutionLabel(Size? fixed, S s, {Size? current, Size? screen}) {
   if (fixed == null) return current == null ? s.auto : s.automaticResolution(resolutionLabel(current));
-  final label = resolutionLabel(fixed);
-  return current == null || current == fixed
+  final target = streamDisplaySize(fixed, screen);
+  final label = resolutionLabel(target);
+  return current == null || current == target
       ? label : s.currentStreamResolution(label, resolutionLabel(current));
 }
 
@@ -347,6 +391,24 @@ class RemoteTarget {
     relayOnly: relayOnly,
     platform: platform,
     unlockOwner: unlockOwner,
+  );
+
+  RemoteTarget withRelayOnly(bool relayOnly) => RemoteTarget(
+    server: server,
+    resolveServer: resolveServer,
+    token: token,
+    source: source,
+    target: target,
+    assistTarget: assistTarget,
+    verifyCode: verifyCode,
+    useFavoriteCode: useFavoriteCode,
+    fromFavorite: fromFavorite,
+    saveFavoriteCode: saveFavoriteCode,
+    mode: mode,
+    relayOnly: relayOnly,
+    platform: platform,
+    unlockOwner: unlockOwner,
+    launchApp: launchApp,
   );
 
   RemoteTarget withVerificationCode(String code, {required bool save}) =>

@@ -224,7 +224,7 @@ func bindChannels(pc *webrtc.PeerConnection, approved sigproto.Message, events *
 		return nil, err
 	}
 	keys := rateWindow{max: 200}
-	input.OnMessage(func(msg webrtc.DataChannelMessage) {
+	handle := func(msg webrtc.DataChannelMessage) {
 		observed := gate.observe.Load()
 		if observed {
 			gate.received.Add(1)
@@ -249,13 +249,27 @@ func bindChannels(pc *webrtc.PeerConnection, approved sigproto.Message, events *
 				gate.rejected.Add(1)
 			}
 		}
+	}
+	var clicks clickOrder
+	input.OnMessage(func(msg webrtc.DataChannelMessage) { clicks.original(msg, handle) })
+	input.OnClose(func() {
+		clicks.close()
+		events.releaseClosedPeer(pc, active)
 	})
-	input.OnClose(func() { events.releaseClosedPeer(pc, active) })
 	if display {
 		return nil, nil
 	}
 
 	ordered, retries := false, uint16(0)
+	// The channel itself advertises support. Old viewers may close it.
+	if repair, openErr := pc.CreateDataChannel(hostio.ClickRepairChannel, &webrtc.DataChannelInit{Ordered: &ordered, MaxRetransmits: &retries}); openErr == nil {
+		limit := rateWindow{max: 64}
+		repair.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if input.ReadyState() == webrtc.DataChannelStateOpen && !msg.IsString && limit.allow() {
+				clicks.repair(msg.Data, handle)
+			}
+		})
+	}
 	motion, err := pc.CreateDataChannel("motion-v1", &webrtc.DataChannelInit{Ordered: &ordered, MaxRetransmits: &retries})
 	if err != nil {
 		return nil, err

@@ -115,11 +115,28 @@ const sessionEnums = <String, Set<String>>{
     'fallback',
   },
   'source': {'sck', 'wgc', 'dxgi', 'gdi'},
+  'displayStage': {
+    'apply',
+    'rollback',
+    'trim',
+    'restore',
+    'empty_config',
+    'snapshot_query',
+    'snapshot_name',
+    'snapshot_capacity',
+    'snapshot_empty',
+    'snapshot_source',
+    'snapshot_monitor',
+    'snapshot_write',
+  },
 };
 const sessionNumbers = {
   'durationMs',
   'fps100',
   'output100',
+  'outputMaxGapMs',
+  'gapSampleAtMs',
+  'gapFullScreen',
   'render100',
   'renderMaxGapMs',
   'displayHz',
@@ -139,6 +156,8 @@ const sessionNumbers = {
   'h',
   'atMs',
   'code',
+  'pathCount',
+  'modeCount',
   'fallbackMs',
   'refreshMilliHz',
   'screens',
@@ -246,6 +265,11 @@ class _Mean {
   }
 
   int scaled(int scale) => (sum * scale / n).round();
+
+  void clear() {
+    sum = 0;
+    n = 0;
+  }
 }
 
 class ViewerSummary {
@@ -264,7 +288,10 @@ class ViewerSummary {
   int? _over50, _over100;
   Duration? _lastRenderLogAt;
   double? _windowMaxRenderGapMs;
-  final _windowOutput = _Mean(),
+  // The timestamp and window mode describe the sample, not an exact frame.
+  ({double ms, int sampleAtMs, bool? fullScreen})? _windowOutputGap;
+  final _windowFps = _Mean(),
+      _windowOutput = _Mean(),
       _windowRender = _Mean(),
       _windowHz = _Mean(),
       _windowLiveHz = _Mean();
@@ -308,12 +335,13 @@ class ViewerSummary {
     );
   }
 
-  void observe(Map<String, Object?> e, Duration now) {
+  void observe(Map<String, Object?> e, Duration now, {bool? fullScreen}) {
     if (ended) return;
     final kind = e['kind'];
     switch (kind) {
       case 'route':
         _fps.add(e['videoFps']);
+        _windowFps.add(e['videoFps']);
         _kbps.add(e['videoKbps']);
         _loss.add(e['loss']);
         if (e['rtt'] case final int ms when ms > 0 && ms <= 60000) {
@@ -407,6 +435,15 @@ class ViewerSummary {
         _windowRender.add(renFps);
         _windowHz.add(hz);
         _windowLiveHz.add(liveHz);
+        if (e['largestOutputGapMs'] case final num gap
+            when gap.isFinite && gap > 0 && gap <= 4294967295 &&
+                gap > (_windowOutputGap?.ms ?? 0)) {
+          _windowOutputGap = (
+            ms: gap.toDouble(),
+            sampleAtMs: (now - start).inMilliseconds,
+            fullScreen: fullScreen,
+          );
+        }
         if (e['renderMaxGapMs'] case final num gap
             when gap.isFinite && gap >= 0) {
           final g = gap.toDouble();
@@ -421,40 +458,7 @@ class ViewerSummary {
           if (hzJump ||
               last == null ||
               now - last >= const Duration(seconds: 10)) {
-            _lastRenderLogAt = now;
-            final loggedHz = hzJump && hzNum != null
-                ? hzNum.round()
-                : (_windowHz.n > 0 ? _windowHz.scaled(1) : null);
-            final loggedLiveHz = hzJump && liveHzNum != null
-                ? liveHzNum.round()
-                : (_windowLiveHz.n > 0 ? _windowLiveHz.scaled(1) : null);
-            if (loggedHz != null) _lastLoggedDisplayHz = loggedHz.toDouble();
-            if (loggedLiveHz != null) {
-              _lastLoggedLiveHz = loggedLiveHz.toDouble();
-            }
-            emit(
-              'render_rate',
-              safeFields({
-                'atMs': (now - start).inMilliseconds,
-                if (hzJump) 'why': 'hz_jump',
-                if (_windowOutput.n > 0) 'output100': _windowOutput.scaled(100),
-                if (_windowRender.n > 0) 'render100': _windowRender.scaled(100),
-                if (_windowMaxRenderGapMs != null)
-                  'renderMaxGapMs': _windowMaxRenderGapMs!.round(),
-                'displayHz': ?loggedHz,
-                'liveHz': ?loggedLiveHz,
-                if (_nativeActive != null) 'native': _nativeActive! ? 1 : 0,
-              }),
-            );
-            _windowOutput.sum = 0;
-            _windowOutput.n = 0;
-            _windowRender.sum = 0;
-            _windowRender.n = 0;
-            _windowHz.sum = 0;
-            _windowHz.n = 0;
-            _windowLiveHz.sum = 0;
-            _windowLiveHz.n = 0;
-            _windowMaxRenderGapMs = null;
+            _emitRenderRate(now, jumpHz: hzJump ? hzNum : null, jumpLiveHz: hzJump ? liveHzNum : null);
           }
         }
         if (e['outputGapsOver50Ms'] case final int n when n >= 0) {
@@ -584,9 +588,48 @@ class ViewerSummary {
     }
   }
 
+  void _emitRenderRate(Duration now, {double? jumpHz, double? jumpLiveHz}) {
+    _lastRenderLogAt = now;
+    final hz = jumpHz?.round() ?? (_windowHz.n > 0 ? _windowHz.scaled(1) : null);
+    final liveHz = jumpLiveHz?.round() ??
+        (_windowLiveHz.n > 0 ? _windowLiveHz.scaled(1) : null);
+    if (hz != null) _lastLoggedDisplayHz = hz.toDouble();
+    if (liveHz != null) _lastLoggedLiveHz = liveHz.toDouble();
+    emit(
+      'render_rate',
+      safeFields({
+        'atMs': (now - start).inMilliseconds,
+        if (jumpHz != null || jumpLiveHz != null) 'why': 'hz_jump',
+        if (_windowFps.n > 0) 'fps100': _windowFps.scaled(100),
+        if (_windowOutput.n > 0) 'output100': _windowOutput.scaled(100),
+        // On macOS, output counts Metal submissions, not actual presentations.
+        if (_windowOutputGap case final gap?) ...{
+          'outputMaxGapMs': gap.ms.round(),
+          'gapSampleAtMs': gap.sampleAtMs,
+          if (gap.fullScreen case final bool full) 'gapFullScreen': full ? 1 : 0,
+        },
+        if (_windowRender.n > 0) 'render100': _windowRender.scaled(100),
+        if (_windowMaxRenderGapMs != null)
+          'renderMaxGapMs': _windowMaxRenderGapMs!.round(),
+        'displayHz': ?hz,
+        'liveHz': ?liveHz,
+        if (_nativeActive != null) 'native': _nativeActive! ? 1 : 0,
+      }),
+    );
+    _windowFps.clear();
+    _windowOutput.clear();
+    _windowRender.clear();
+    _windowHz.clear();
+    _windowLiveHz.clear();
+    _windowOutputGap = null;
+    _windowMaxRenderGapMs = null;
+  }
+
   void finish(Duration now, String reason) {
     if (ended) return;
     ended = true;
+    // Keep the last partial interval without expanding the size-limited summary.
+    if (_windowOutputGap != null && _lastRenderLogAt != null) _emitRenderRate(now);
     final ms = (now - start).inMilliseconds.clamp(1, 4294967295);
     final sorted = _rtt.keys.toList()..sort();
     final total = _rtt.values.fold<int>(0, (a, b) => a + b);

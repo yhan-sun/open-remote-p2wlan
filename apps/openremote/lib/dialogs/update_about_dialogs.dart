@@ -927,6 +927,7 @@ class UpdatePage extends StatefulWidget {
 class _UpdatePageState extends State<UpdatePage> {
   late final _buildInfo =
       widget.updates?.readInstalledBuild() ?? PackageInfo.fromPlatform();
+  final _notesScroll = ScrollController();
   String? _openPageNotice;
 
   @override
@@ -938,6 +939,12 @@ class _UpdatePageState extends State<UpdatePage> {
         if (mounted) unawaited(widget.updates?.check());
       }),
     );
+  }
+
+  @override
+  void dispose() {
+    _notesScroll.dispose();
+    super.dispose();
   }
 
   @override
@@ -956,42 +963,58 @@ class _UpdatePageState extends State<UpdatePage> {
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 640),
-            child: ListView(
-              padding: EdgeInsets.all(context.or.metrics.pagePadding),
-              children: [
-                const SizedBox(height: ORSpace.xl),
-                const Center(child: ORBrandMark(size: 64)),
-                const SizedBox(height: ORSpace.md),
-                Text(s.appName, style: t.title, textAlign: TextAlign.center),
-                const SizedBox(height: ORSpace.xs),
-                FutureBuilder<PackageInfo>(
-                  future: _buildInfo,
-                  builder: (context, snapshot) {
-                    final build = updates?.installedBuild ?? snapshot.data;
-                    if (build == null) return const SizedBox.shrink();
-                    final number = build.buildNumber.isEmpty
-                        ? ''
-                        : ' (${build.buildNumber})';
-                    return Text(
-                      '${s.aboutVersion} ${build.version}$number',
-                      style: t.label,
-                      textAlign: TextAlign.center,
-                    );
-                  },
-                ),
-                const SizedBox(height: ORSpace.xxl),
-                if (updates == null)
-                  Text(
-                    s.updateCurrent,
-                    style: t.body,
-                    textAlign: TextAlign.center,
-                  )
-                else
-                  ListenableBuilder(
-                    listenable: updates,
-                    builder: (_, _) => _status(context, updates),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final compact = constraints.maxHeight < 480;
+                return Padding(
+                  padding: EdgeInsets.all(context.or.metrics.pagePadding),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(height: compact ? ORSpace.sm : ORSpace.xl),
+                      Center(child: ORBrandMark(size: compact ? 40 : 64)),
+                      SizedBox(height: compact ? ORSpace.xs : ORSpace.md),
+                      Text(
+                        s.appName,
+                        style: t.title,
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: ORSpace.xs),
+                      FutureBuilder<PackageInfo>(
+                        future: _buildInfo,
+                        builder: (context, snapshot) {
+                          final build =
+                              updates?.installedBuild ?? snapshot.data;
+                          if (build == null) return const SizedBox.shrink();
+                          final number = build.buildNumber.isEmpty
+                              ? ''
+                              : ' (${build.buildNumber})';
+                          return Text(
+                            '${s.aboutVersion} ${build.version}$number',
+                            style: t.label,
+                            textAlign: TextAlign.center,
+                          );
+                        },
+                      ),
+                      SizedBox(height: compact ? ORSpace.md : ORSpace.xxl),
+                      if (updates == null)
+                        Text(
+                          s.updateCurrent,
+                          style: t.body,
+                          textAlign: TextAlign.center,
+                        )
+                      else
+                        Expanded(
+                          child: ListenableBuilder(
+                            listenable: updates,
+                            builder: (_, _) =>
+                                _status(context, updates, compact: compact),
+                          ),
+                        ),
+                    ],
                   ),
-              ],
+                );
+              },
             ),
           ),
         ),
@@ -999,7 +1022,11 @@ class _UpdatePageState extends State<UpdatePage> {
     );
   }
 
-  Widget _status(BuildContext context, ReleaseUpdates updates) {
+  Widget _status(
+    BuildContext context,
+    ReleaseUpdates updates, {
+    bool compact = false,
+  }) {
     final s = S.of(context);
     final t = context.or.text;
     final c = context.or.colors;
@@ -1036,61 +1063,76 @@ class _UpdatePageState extends State<UpdatePage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ORCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (updates.installedYanked)
-                Text(s.updateWithdrawn, style: t.headline),
-              if (updates.updateRequired)
-                Text(
-                  s.updateMinimum(updates.minimumVersion.toString()),
-                  style: t.headline,
-                ),
-              Text(message, style: t.headline),
-              if (notes.isNotEmpty) ...[
-                const SizedBox(height: ORSpace.md),
-                ReleaseNotesMarkdown(
-                  data: notes,
-                  style: t.body.copyWith(height: 1.55),
-                ),
-              ],
-              if (external && _openPageNotice != null) ...[
-                const SizedBox(height: ORSpace.md),
-                Text(
-                  _openPageNotice!,
-                  style: t.label.copyWith(color: c.textSecondary),
-                ),
-              ],
-              if (transfer != null) ...[
-                const SizedBox(height: ORSpace.lg),
-                Text(
-                  transfer,
-                  style: t.label.copyWith(
-                    color: failed ? c.danger : c.textSecondary,
+        Flexible(
+          child: ORCard(
+            clip: true,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (updates.installedYanked)
+                  Text(s.updateWithdrawn, style: t.headline),
+                if (updates.updateRequired)
+                  Text(
+                    s.updateMinimum(updates.minimumVersion.toString()),
+                    style: t.headline,
                   ),
-                ),
-              ],
-              if (checking || (!external && updates.busy)) ...[
-                const SizedBox(height: ORSpace.md),
-                if (progress == null)
-                  ORLoadingState(
-                    padding: const EdgeInsets.symmetric(vertical: ORSpace.md),
-                    message: checking
-                        ? s.loadingCheckingUpdate
-                        : s.loadingPreparingUpdate,
-                  )
-                else
-                  LinearProgressIndicator(
-                    color: c.accent,
-                    value: (progress / 100).clamp(0, 1),
+                Text(message, style: t.headline),
+                if (notes.isNotEmpty) ...[
+                  const SizedBox(height: ORSpace.md),
+                  Flexible(
+                    child: Scrollbar(
+                      controller: _notesScroll,
+                      child: SingleChildScrollView(
+                        controller: _notesScroll,
+                        primary: false,
+                        child: ReleaseNotesMarkdown(
+                          data: notes,
+                          style: t.body.copyWith(height: 1.55),
+                        ),
+                      ),
+                    ),
                   ),
+                ],
+                if (external && _openPageNotice != null) ...[
+                  const SizedBox(height: ORSpace.md),
+                  Text(
+                    _openPageNotice!,
+                    style: t.label.copyWith(color: c.textSecondary),
+                  ),
+                ],
+                if (transfer != null) ...[
+                  const SizedBox(height: ORSpace.lg),
+                  Text(
+                    transfer,
+                    style: t.label.copyWith(
+                      color: failed ? c.danger : c.textSecondary,
+                    ),
+                  ),
+                ],
+                if (checking || (!external && updates.busy)) ...[
+                  const SizedBox(height: ORSpace.md),
+                  if (progress == null)
+                    ORLoadingState(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: ORSpace.md,
+                      ),
+                      message: checking
+                          ? s.loadingCheckingUpdate
+                          : s.loadingPreparingUpdate,
+                    )
+                  else
+                    LinearProgressIndicator(
+                      color: c.accent,
+                      value: (progress / 100).clamp(0, 1),
+                    ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
         if (updates.supported && !checking && (external || !updates.busy)) ...[
-          const SizedBox(height: ORSpace.xl),
+          SizedBox(height: compact ? ORSpace.md : ORSpace.xl),
           ORButton(
             label: external
                 ? s.openReleasePage

@@ -120,6 +120,10 @@ Future<String> terminalHtml({
   final font = await rootBundle.load(
     '${base}jetbrains-mono-latin-400-normal.woff2',
   );
+  const polyfill =
+      "if(typeof Element!=='undefined'&&!Element.prototype.replaceChildren){"
+      "Element.prototype.replaceChildren=function(){this.textContent='';"
+      "for(var i=0;i<arguments.length;i++)this.append(arguments[i]);};}";
   return (await asset('page.html'))
       .replaceFirst('/*XTERM*/', await asset('xterm.css'))
       .replaceFirst(
@@ -130,7 +134,7 @@ Future<String> terminalHtml({
       )
       .replaceFirst(
         '/*SCRIPTS*/',
-        'window.mobile=$mobile;window.terminalFonts=$families;$bridge\n${scripts.join("\n;\n")}\n',
+        '$polyfill\nwindow.mobile=$mobile;window.terminalFonts=$families;$bridge\n${scripts.join("\n;\n")}\n',
       );
 }
 
@@ -169,6 +173,8 @@ class _TerminalPageState extends State<TerminalPage>
   int _epoch = 0;
   bool _dialog = false;
   bool _ready = false;
+  bool _dartFallback = false;
+  bool get _useDartTerminal => Platform.isLinux || _dartFallback;
   bool _connecting = false;
   bool _wasConnected = false;
   bool _closingWindow = false;
@@ -256,8 +262,9 @@ class _TerminalPageState extends State<TerminalPage>
     _macWeb = null;
     _macHtml = null;
     _ready = false;
+    _dartFallback = false;
     _sessions.connecting();
-    if (Platform.isLinux) {
+    if (_useDartTerminal) {
       _ready = true;
       _loaded = _connect();
       return;
@@ -302,29 +309,53 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   Future<void> _loadWindows(win.WebviewController edge) async {
-    await edge.initialize();
-    if (!mounted) return;
-    await edge.setPopupWindowPolicy(win.WebviewPopupWindowPolicy.deny);
-    if (!mounted) return;
-    _messages = edge.webMessage.listen((value) {
-      if (!mounted ||
-          value is! List ||
-          value.length != 2 ||
-          value.first != _nonce) {
+    try {
+      await edge.initialize();
+      if (!mounted || _edge != edge) {
+        edge.dispose().ignore();
         return;
       }
-      final message = value.last;
-      if (message is! List || message.isEmpty) return;
-      if (message.first == 'ready') {
-        if (_ready) return;
-        _ready = true;
-        unawaited(_connect());
-      } else if (_ready) {
-        unawaited(_action(message));
+      await edge.setPopupWindowPolicy(win.WebviewPopupWindowPolicy.deny);
+      if (!mounted || _edge != edge) {
+        edge.dispose().ignore();
+        return;
       }
-    });
-    final html = await _html();
-    if (mounted) await edge.loadStringContent(html);
+      _messages = edge.webMessage.listen((value) {
+        if (!mounted ||
+            _edge != edge ||
+            value is! List ||
+            value.length != 2 ||
+            value.first != _nonce) {
+          return;
+        }
+        final message = value.last;
+        if (message is! List || message.isEmpty) return;
+        if (message.first == 'ready') {
+          if (_ready) return;
+          _ready = true;
+          unawaited(_connect());
+        } else if (_ready) {
+          unawaited(_action(message));
+        }
+      });
+      final html = await _html();
+      if (!mounted || _edge != edge) {
+        edge.dispose().ignore();
+        return;
+      }
+      await edge.loadStringContent(html);
+    } catch (_) {
+      // Edge WebView2 Runtime is often absent on clean Windows 10 / LTSC PCs
+      // and unsupported on Win10 < 1803; fall back to the built-in Dart xterm.
+      edge.dispose().ignore();
+      if (!mounted || _edge != edge) return;
+      _messages?.cancel().ignore();
+      _messages = null;
+      _edge = null;
+      setState(() => _dartFallback = true);
+      _ready = true;
+      await _connect();
+    }
   }
 
   Future<void> _load(WebViewController web) async {
@@ -410,9 +441,9 @@ class _TerminalPageState extends State<TerminalPage>
   late ByteConversionSink _output;
 
   void _linuxRender(Map<String, dynamic> e) {
-    final id = e['id'];
+    final id = e['id'] ?? _activeId;
     void send(String kind, Map<String, dynamic> data) {
-      if (mounted && id == _sessions.active) {
+      if (mounted && id != null && id == _sessions.active) {
         unawaited(
           _action([
             'send',
@@ -422,15 +453,24 @@ class _TerminalPageState extends State<TerminalPage>
       }
     }
 
+    void syncSize() {
+      if (_replaying || !_sessions.writable) return;
+      final cols = _terminal.viewWidth;
+      final rows = _terminal.viewHeight;
+      if (cols > 0 && rows > 0) send('resize', {'cols': cols, 'rows': rows});
+    }
+
     switch (e['kind']) {
       case 'leave':
+        _poll?.cancel();
+        _activeId = null;
       case 'offline':
         _poll?.cancel();
       case 'create':
       case 'attach':
         _poll?.cancel();
         if (id != _activeId || _replaying) {
-          _activeId = id;
+          _activeId = id as String?;
           _offset = 0;
           _terminal = xterm.Terminal(maxLines: 10000);
           _output = const Utf8Decoder(allowMalformed: true)
@@ -449,8 +489,11 @@ class _TerminalPageState extends State<TerminalPage>
             }
           };
           _terminal.onResize = (cols, rows, _, _) {
-            if (!_replaying) send('resize', {'cols': cols, 'rows': rows});
+            if (!_replaying && _sessions.writable) {
+              send('resize', {'cols': cols, 'rows': rows});
+            }
           };
+          if (mounted) setState(() {});
         }
         _replaying = true;
         send('pull', {
@@ -460,6 +503,7 @@ class _TerminalPageState extends State<TerminalPage>
         });
       case 'output':
         if (id != _activeId) return;
+        if (e['reset'] == true) _terminal.eraseDisplay();
         if (e['data'] case final String data) {
           _output.add(base64Decode(data));
         }
@@ -468,6 +512,7 @@ class _TerminalPageState extends State<TerminalPage>
         if (_replaying && (caught || e['snapshot'] == true)) {
           _replaying = false;
           _sessions.markScreenReady(id as String);
+          syncSize();
         }
         if (!caught || e['ended'] != true) {
           final wait = caught && e['follow'] == true;
@@ -476,13 +521,15 @@ class _TerminalPageState extends State<TerminalPage>
             () => send('pull', {'offset': _offset, 'wait': wait}),
           );
         }
+      case 'resize':
+        syncSize();
       case 'paste':
         if (_sessions.writable) _terminal.paste(e['text'] as String);
     }
   }
 
   void _render(Map<String, dynamic> event) {
-    if (Platform.isLinux) {
+    if (_useDartTerminal) {
       _linuxRender(event);
       return;
     }
@@ -718,7 +765,7 @@ class _TerminalPageState extends State<TerminalPage>
             widget.openWindow != null ||
                 snapshot.connectionState != ConnectionState.done
             ? const SizedBox.shrink()
-            : Platform.isLinux
+            : _useDartTerminal
             ? xterm.TerminalView(
                 _terminal,
                 key: ObjectKey(_terminal),

@@ -72,11 +72,10 @@ extension AppStateAuth on AppState {
     });
     _poll = Timer.periodic(const Duration(seconds: 30), (_) => _pollAccount());
     // Report this device online; refresh when it comes up so it shows at once.
+    // Files and terminal hosts start on demand when the server supports wake-service,
+    // or fall back to standing connections once presence reports an older server.
     _hostWanted = true;
     unawaited(_startHost());
-    final filesEpoch = ++_filesEpoch;
-    unawaited(_startFilesHost(filesEpoch));
-    unawaited(_startTerminal());
     unawaited(_startPresence());
   }
 
@@ -115,11 +114,21 @@ extension AppStateAuth on AppState {
     try {
       final prefs = await SharedPreferences.getInstance();
       if (client.session?.token == session.token) {
-        await prefs.setString(AppState._serverKey, session.server);
+        final saved = await prefs.setString(AppState._serverKey, session.server);
+        if (!saved) {
+          AppLogger.log('prefs_state_error', {
+            'op': 'save_server',
+            'reason': 'write_false',
+          });
+        }
         await _signInWrite;
       }
     } catch (_) {
       // The account can still be used when platform storage fails.
+      AppLogger.log('prefs_state_error', {
+        'op': 'save_server',
+        'reason': 'exception',
+      });
     }
   }
 
@@ -141,6 +150,14 @@ extension AppStateAuth on AppState {
     );
     final resolvedName = _effectiveDeviceName(await nameFuture);
     final toolInterfaces = await tools;
+    final desktopHost = !kIsWeb &&
+        const {'macos', 'windows', 'linux'}.contains(localPlatform());
+    final hasHelper = desktopHost &&
+        (await OpenRemoteNative.helperInfo().timeout(
+              const Duration(seconds: 2),
+              onTimeout: () => null,
+            )) !=
+            null;
     if (_disposed ||
         _quitting ||
         !identical(client.device, device) ||
@@ -178,11 +195,40 @@ extension AppStateAuth on AppState {
       onDeviceTool: toolInterfaces == null
           ? null
           : (tool) => unawaited(deviceTools.handle(tool)),
+      wakeFiles: hasHelper,
+      wakeTerminal: hasHelper,
+      onWakeService: hasHelper ? _onWakeService : null,
       onState: (online) {
         if (_disposed || _quitting || client.session?.token != session.token) return;
         _pushOnline = online;
         _wallpaperUpload.online = online;
-        if (online) client.setLanBusy(_incoming?.local == true);
+        if (online) {
+          client.setLanBusy(_incoming?.local == true);
+          if (client.presenceWakeSupported) {
+            _serviceWakeMode = true;
+            if (_filesHost != null && !_filesBusy && _filesRequest == null) {
+              _armFilesIdleTimer();
+            }
+            if (_terminalHost != null && _terminalActiveIds.isEmpty) {
+              _armTerminalIdleTimer();
+            }
+          } else {
+            _serviceWakeMode = false;
+            _filesIdleTimer?.cancel();
+            _filesIdleTimer = null;
+            _terminalIdleTimer?.cancel();
+            _terminalIdleTimer = null;
+            if (hasHelper && _hostWanted) {
+              if (_filesHost == null && !_filesStarting) {
+                final filesEpoch = ++_filesEpoch;
+                unawaited(_startFilesHost(filesEpoch));
+              }
+              if (_terminalHost == null && !_terminalStarting) {
+                unawaited(_startTerminal());
+              }
+            }
+          }
+        }
         if (!online) {
           _invalidateDirectory();
           return;

@@ -63,8 +63,35 @@ extension TerminalHost on AppState {
     MethodChannel(channel).invokeMethod<void>('terminalPeers', text).ignore();
   }
 
+  static const _terminalIdleTimeout = Duration(seconds: 30);
+
+  void _armTerminalIdleTimer() {
+    _terminalIdleTimer?.cancel();
+    final host = _terminalHost;
+    if (host == null) return;
+    _terminalIdleTimer = Timer(_terminalIdleTimeout, () {
+      _terminalIdleTimer = null;
+      if (_terminalHost != host || _terminalActiveIds.isNotEmpty) return;
+      _stopTerminal();
+    });
+  }
+
+  void _wakeTerminalHost() {
+    if (_terminalHost != null) {
+      if (_terminalActiveIds.isEmpty) _armTerminalIdleTimer();
+      return;
+    }
+    if (_terminalStarting) return;
+    _terminalRetry?.cancel();
+    unawaited(_startTerminal(onDemand: true));
+  }
+
   void _stopTerminal() {
     _terminalEpoch++;
+    _terminalIdleTimer?.cancel();
+    _terminalIdleTimer = null;
+    _terminalStarting = false;
+    _terminalActiveIds.clear();
     _terminalHost?.stop();
     _terminalHost = null;
     _cancelTerminalRequests();
@@ -85,29 +112,34 @@ extension TerminalHost on AppState {
 
   // The broker verifies both devices and their account before the host
   // acknowledges a terminal channel. Never consult a per-device trust cache.
-  Future<void> _startTerminal() async {
+  Future<void> _startTerminal({bool onDemand = false}) async {
     final session = client.session,
         device = client.device,
         server = client.server;
     final platform = localPlatform();
     if (!_hostWanted ||
         _terminalHost != null ||
+        _terminalStarting ||
         session == null ||
         device == null ||
         server == null ||
         !{'macos', 'windows', 'linux'}.contains(platform)) {
       return;
     }
+    _terminalStarting = true;
     final epoch = ++_terminalEpoch;
     late final FilesProcess host;
     try {
       host = await FilesProcess.start('terminal-host', server.toString());
     } on FileHelperUnavailable {
+      _terminalStarting = false;
       return;
     } catch (_) {
-      _scheduleTerminal(epoch);
+      _terminalStarting = false;
+      if (!_serviceWakeMode) _scheduleTerminal(epoch);
       return;
     }
+    _terminalStarting = false;
     if (epoch != _terminalEpoch ||
         !_hostWanted ||
         client.session?.token != session.token) {
@@ -115,8 +147,13 @@ extension TerminalHost on AppState {
       return;
     }
     _terminalHost = host;
+    _terminalActiveIds.clear();
+    if (onDemand || _serviceWakeMode) _armTerminalIdleTimer();
     void ended() {
       if (_terminalHost != host) return;
+      _terminalIdleTimer?.cancel();
+      _terminalIdleTimer = null;
+      _terminalActiveIds.clear();
       _terminalHost = null;
       _cancelTerminalRequests();
       host.stop();
@@ -124,7 +161,7 @@ extension TerminalHost on AppState {
         _terminalPeers.removeWhere((id, _) => !id.startsWith('lan:'));
         _showTerminals();
       }
-      _scheduleTerminal(epoch);
+      if (!_serviceWakeMode) _scheduleTerminal(epoch);
     }
 
     host.events.listen(
@@ -135,6 +172,9 @@ extension TerminalHost on AppState {
           case 'ready':
             _terminalFailures = 0;
           case 'request':
+            if (id.isNotEmpty) _terminalActiveIds.add(id);
+            _terminalIdleTimer?.cancel();
+            _terminalIdleTimer = null;
             final prompt = requestTerminalAccess(id, event);
             unawaited(
               prompt.then((allow) {
@@ -144,6 +184,9 @@ extension TerminalHost on AppState {
               }),
             );
           case 'connected':
+            if (id.isNotEmpty) _terminalActiveIds.add(id);
+            _terminalIdleTimer?.cancel();
+            _terminalIdleTimer = null;
             final name = (event['requester'] as Map?)?['name'] as String?;
             _terminalPeers[id] = name != null && name.isNotEmpty
                 ? name
@@ -152,6 +195,10 @@ extension TerminalHost on AppState {
           case 'left':
             if (_terminalRequests.containsKey(id)) _cancelTerminalRequests(id);
             if (_terminalPeers.remove(id) != null) _showTerminals();
+            _terminalActiveIds.remove(id);
+            if ((onDemand || _serviceWakeMode) && _terminalActiveIds.isEmpty) {
+              _armTerminalIdleTimer();
+            }
         }
       },
       onDone: ended,

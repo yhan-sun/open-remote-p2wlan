@@ -33,9 +33,18 @@ type approvedPort struct {
 	expires int64
 }
 
+// PresenceOptions configures optional capabilities negotiated over presence.
+type PresenceOptions struct {
+	WakeFiles       bool
+	WakeTerminal    bool
+	OnWakeService   func(mode string)
+	OnWakeSupported func(supported bool)
+}
+
 type presenceRuntime struct {
 	cfg     Config
 	details *sigproto.DeviceDetails
+	opts    PresenceOptions
 	mu      sync.Mutex
 	ports   map[string]approvedPort
 }
@@ -43,9 +52,16 @@ type presenceRuntime struct {
 // RunPresence keeps the /api/account/presence WebSocket open for a Linux host
 // and serves incoming device-tool operations (port mapping, WoL, power).
 func RunPresence(ctx context.Context, cfg Config, details *sigproto.DeviceDetails) error {
+	return RunPresenceWithOptions(ctx, cfg, details, PresenceOptions{})
+}
+
+// RunPresenceWithOptions behaves like RunPresence with optional on-demand
+// service wake callbacks.
+func RunPresenceWithOptions(ctx context.Context, cfg Config, details *sigproto.DeviceDetails, opts PresenceOptions) error {
 	rt := &presenceRuntime{
 		cfg:     cfg,
 		details: details,
+		opts:    opts,
 		ports:   make(map[string]approvedPort),
 	}
 	backoff := 500 * time.Millisecond
@@ -88,6 +104,8 @@ func (r *presenceRuntime) serveOnce(ctx context.Context, backoff *time.Duration)
 	err = sigclient.Write(regCtx, ws, sigproto.Message{
 		Kind:            "register",
 		ReplacePresence: true,
+		WakeFiles:       r.opts.WakeFiles,
+		WakeTerminal:    r.opts.WakeTerminal,
 		Device:          &dev,
 	})
 	stopReg()
@@ -109,11 +127,20 @@ func (r *presenceRuntime) serveOnce(ctx context.Context, backoff *time.Duration)
 	}
 	*backoff = 500 * time.Millisecond
 	log.Printf("linux-host presence: online as %s (%s)", r.cfg.DeviceName, r.cfg.DeviceID)
+	if r.opts.OnWakeSupported != nil {
+		r.opts.OnWakeSupported(ready.WakeSupported)
+	}
 
 	for {
 		msg, err := sigclient.Read(ctx, ws)
 		if err != nil {
 			return err
+		}
+		if msg.Kind == "wake-service" && r.opts.OnWakeService != nil {
+			if msg.Mode == sigproto.ModeFiles || msg.Mode == sigproto.ModeTerminal {
+				r.opts.OnWakeService(msg.Mode)
+			}
+			continue
 		}
 		if msg.Kind == "device-tool" && msg.Tool != nil {
 			raw, _ := json.Marshal(msg.Tool)

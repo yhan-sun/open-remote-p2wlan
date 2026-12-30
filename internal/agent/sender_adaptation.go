@@ -39,7 +39,8 @@ type pressureSample struct {
 	age                               time.Duration
 	slow, cuts, congested, atCeiling  bool
 	userCapped, burstLimited, drained bool
-	cleanMotion                       bool
+	cleanMotion, repairMotion         bool
+	verifiedReturn                    bool
 }
 
 // Compare the wire estimate and the video allocation in their own units.
@@ -113,6 +114,34 @@ func (a *adaptation) demand(i int, codec string) int {
 	return int(float64(a.base.Width*a.base.Height) * scale * scale * float64(f.fps) * bpp)
 }
 
+// A previously sustained cadence is worth checking for a few seconds after
+// a direct path drops FPS. Never carry this evidence across a format, route
+// or resolution change. A failed upgrade still runs the full rollback timer.
+func (a *adaptation) recentCadence(now time.Time) bool {
+	if a.index <= 0 || a.index >= len(a.levels) || a.cooldown != 4*time.Second ||
+		a.provenAt.IsZero() || now.Before(a.provenAt) || now.Sub(a.provenAt) > 3*time.Minute ||
+		!a.upAt.IsZero() || now.Before(a.retry) || a.recoverAfter.IsZero() ||
+		now.Before(a.recoverAfter.Add(-a.cooldown)) || now.Sub(a.recoverAfter) > 4*time.Second {
+		return false
+	}
+	top, current := a.levels[0], a.levels[a.index]
+	return top.width == current.width && top.height == current.height &&
+		current.fps < top.fps && top.fps <= 60
+}
+
+// Probing can validate the former top cadence within the existing wire cap,
+// without changing the media rate or giving probes any additional credit.
+func (a *adaptation) probeDemand(codec string, recheck bool) int {
+	if a.index == 0 {
+		return 0
+	}
+	rung := a.index - 1
+	if recheck {
+		rung = 0
+	}
+	return a.demand(rung, codec) * 13 / 10
+}
+
 func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (senderFormat, bool) {
 	if len(a.levels) == 0 || x.budget <= 0 || now.Before(a.retry) {
 		return senderFormat{}, false
@@ -125,9 +154,12 @@ func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (send
 	// Two clean windows establish both the original operating point and
 	// its return. Never infer the top rate from the quiet-desktop floor.
 	current := a.index
-	if x.cleanMotion && !x.congested && !x.slow && !x.cuts && x.loss == 0 &&
-		x.age < 50*time.Millisecond && x.encoded > 0 && x.encoded <= x.budget*12/10 &&
-		x.budget >= a.demand(0, codec)*13/10 && !now.Before(a.encoderBusyUntil) {
+	// A fully serviced lower cadence can reclaim an already proven top
+	// format under random loss. It must never establish the proof itself.
+	resuming := current > 0 && x.repairMotion && x.loss <= 150
+	served := !x.congested && !x.slow && !x.cuts && x.age < 50*time.Millisecond &&
+		x.encoded > 0 && x.encoded <= x.budget*12/10 && !now.Before(a.encoderBusyUntil)
+	if (x.cleanMotion && x.loss == 0 || resuming) && served && x.budget >= a.demand(0, codec)*13/10 {
 		a.cleanWindows++
 		if current == 0 && a.cleanWindows >= 2 {
 			a.provenAt = now
@@ -177,8 +209,8 @@ func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (send
 		// Some requested cadences cost more than even the maximum video
 		// allocation. Once clean direct delivery has reached that ceiling,
 		// allow the next cadence at the same bitrate, one rung at a time.
-		if current > 0 && !x.congested && !x.cuts && !x.slow && x.loss <= 5 && x.age < 100*time.Millisecond &&
-			(x.budget >= a.demand(current-1, codec)*13/10 || x.atCeiling && x.budget >= need) {
+		if current > 0 && !x.congested && !x.cuts && !x.slow && x.age < 100*time.Millisecond &&
+			((x.loss <= 5 || x.loss <= 150) && x.budget >= a.demand(current-1, codec)*13/10 || x.loss <= 5 && x.atCeiling && x.budget >= need) {
 			a.good++
 		} else {
 			a.good = 0
@@ -213,6 +245,10 @@ func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (send
 		}
 	case a.bad >= windows:
 		next++
+	case x.verifiedReturn && x.cleanMotion && x.loss == 0 && served && !bad && a.recentCadence(now) && x.budget >= a.demand(0, codec):
+		// Fresh transport headroom and a complete clean encoding window
+		// allow a cadence-only return. Never relax the actual pacing rate.
+		next = 0
 	case current > 0 && a.cleanWindows >= 2 && !a.provenAt.IsZero() && now.Sub(a.provenAt) <= 3*time.Minute &&
 		a.cooldown <= 4*time.Second && !now.Before(a.recoverAfter):
 		next = 0
@@ -281,13 +317,6 @@ func (s *hostSession) adaptSender(now time.Time, target, ceiling int, age time.D
 		base.FPS = capSenderFPS(base.FPS, s.senderSourceFPS())
 		a.reset(base, now)
 	}
-	// Reaching the top ends probing. While reduced, prove the 30%
-	// headroom required by the next rung, never the full display ladder.
-	next := 0
-	if a.index > 0 {
-		next = a.demand(a.index-1, s.videoCodec) * 13 / 10
-	}
-	measured.setDemand(a.demand(a.index, s.videoCodec), next, a.levels[a.index].fps)
 	q := measured.bounded
 	relay := s.pathName == "relay"
 	q.relayPath.Store(relay)
@@ -299,11 +328,20 @@ func (s *hostSession) adaptSender(now time.Time, target, ceiling int, age time.D
 		q.relayProof, q.trialAck = time.Time{}, time.Time{}
 	}
 	first, last, rise, proof := q.firstMediaAck, q.lastMediaAck, q.queueRise, q.relayProof
-	pressure, clean := q.lastPressure.After(a.window), now.Before(q.cleanUntil)
+	pressure, congested, clean := q.lastPressure.After(a.window), q.lastCongested.After(a.window), now.Before(q.cleanUntil)
 	burstLimited := q.burstLimited
 	drained := q.videoLimit.lastEmpty.After(a.window)
 	noLoss := q.lossBP == 0
+	ackRate := q.ackBps
 	q.mu.Unlock()
+	current := a.demand(a.index, s.videoCodec)
+	recheck := a.recentCadence(now) && s.pathName == "direct" && !s.customBitrate &&
+		s.estimateReceived && !s.estimateStale && !s.multiScreen.started && !s.windowRemote.hasActive() &&
+		clean && noLoss && !burstLimited && !pressure && !congested && !rise.After(a.window) &&
+		last.After(a.window) && now.Sub(last) <= 250*time.Millisecond && ackRate >= current/2 &&
+		peerLoss(s.activePeer.Load()) == 0 && age < 50*time.Millisecond
+	next := a.probeDemand(s.videoCodec, recheck)
+	measured.setDemand(current, next, a.levels[a.index].fps)
 	fresh := !first.IsZero() && now.Sub(last) <= 1500*time.Millisecond && !s.estimateStale
 	if relay && fresh && !now.Before(a.retry) {
 		// This runs on the 250 ms sender tick, including during startup.
@@ -395,16 +433,29 @@ func (s *hostSession) adaptSender(now time.Time, target, ceiling int, age time.D
 	if now.Sub(s.health.captureAt) < 2*time.Second && a.capture >= 8 {
 		slow = slow || float64(a.frames)/elapsed.Seconds() < min(a.capture, float64(s.videoState.FPS))*.65
 	}
-	x := pressureSample{congested: pressure, budget: target, target: s.rateBaseline, age: age, loss: peerLoss(s.activePeer.Load()), slow: slow, cuts: cuts > a.cuts}
+	x := pressureSample{congested: congested, budget: target, target: s.rateBaseline, age: age, loss: peerLoss(s.activePeer.Load()), slow: slow, cuts: cuts > a.cuts}
 	x.cleanMotion = fresh && clean && noLoss && !burstLimited && !s.customBitrate && s.pathName == "direct" &&
 		s.estimateReceived && !s.multiScreen.started && !s.windowRemote.hasActive() &&
 		float64(a.frames)/elapsed.Seconds() >= .85*float64(a.levels[a.index].fps)
+
+	// A low rung can receive a good encoding budget before wire capacity
+	// is sufficient for the original frame rate. Require both.
+	if recheck {
+		need := a.demand(0, s.videoCodec)
+		x.verifiedReturn = min(s.lastEstimate, int(measured.rate.Load())) >= need*13/10 &&
+			target >= need && !measured.FeedbackSilent(now, 250*time.Millisecond)
+	}
 	x.userCapped = s.atUserVideoCap(ceiling, target)
 	x.drained = s.customBitrate && fresh && drained
 	x.burstLimited = burstLimited && fresh && !s.customBitrate && s.pathName == "direct"
 	x.atCeiling = clean && s.pathName == "direct" && s.estimateReceived && !s.estimateStale &&
 		ceiling >= hostio.DefaultVideoBitrate && s.lastEstimate >= ceiling && target >= videoBitrate(ceiling, ceiling)
 	x.encoded = int(float64(a.bytes) * 8 / elapsed.Seconds())
+	if fresh && !s.customBitrate && s.pathName == "direct" && !s.multiScreen.started && !s.windowRemote.hasActive() {
+		// This affects format selection only. Encoder and pacer keep their
+		// independently enforced media and wire limits.
+		a.allowRepairBudget(&x, s.videoCodec, min(s.lastEstimate, int(measured.rate.Load())), float64(a.frames)/elapsed.Seconds())
+	}
 	if slow && fresh && s.customBitrate && x.userCapped && a.base.FixedSize &&
 		!s.multiScreen.started && !s.windowRemote.hasActive() {
 		x.cappedFPS = int(float64(a.frames) / elapsed.Seconds())

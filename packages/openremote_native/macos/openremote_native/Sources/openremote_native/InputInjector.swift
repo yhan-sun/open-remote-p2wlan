@@ -7,6 +7,14 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+/// Marks the input the host injects for the viewer, so the privacy
+/// screen's event tap can tell it from the local keyboard and mouse.
+enum InjectedInput {
+  static let marker: Int64 = 0x4F52_4952  // "ORIR"
+
+  static func mark(_ event: CGEvent?) { event?.setIntegerValueField(.eventSourceUserData, value: marker) }
+}
+
 /// Replays the viewer's mouse and keyboard on this Mac (needs Accessibility).
 final class InputInjector {
   private var pressed = Set<CGKeyCode>()
@@ -17,6 +25,13 @@ final class InputInjector {
   private var lastClick: (button: Int, position: CGPoint, time: TimeInterval, count: Int64)?
   private let display: CGDirectDisplayID
   private let source = CGEventSource(stateID: .hidSystemState)
+  // Writing user data directly to a wheel event can prevent smoothing
+  // tools from tagging copies. Inherit our marker from the source instead.
+  private let wheelSource: CGEventSource? = {
+    let source = CGEventSource(stateID: .hidSystemState)
+    source?.userData = InjectedInput.marker
+    return source
+  }()
 
   init(display: CGDirectDisplayID) { self.display = display }
 
@@ -61,12 +76,7 @@ final class InputInjector {
       if !atPointer { move(to: pt) }
       let dy = (input["dy"] as? NSNumber)?.int32Value ?? 0
       let dx = (input["dx"] as? NSNumber)?.int32Value ?? 0
-      let event = CGEvent(
-        scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)
-      event?.location = pt
-      event?.flags = modifiers
-      InjectedInput.mark(event)
-      event?.post(tap: .cghidEventTap)
+      wheelEvent(at: pt, dx: dx, dy: dy, flags: modifiers)?.post(tap: .cghidEventTap)
     case "key":
       if let name = input["key"] as? String, let code = Self.keyCodes[name] { key(code, down: input["down"] as? Bool == true) }
     case "text":
@@ -74,6 +84,15 @@ final class InputInjector {
     case "release": releaseAll()
     default: break
     }
+  }
+
+  func wheelEvent(at point: CGPoint, dx: Int32, dy: Int32, flags: CGEventFlags) -> CGEvent? {
+    let event = CGEvent(
+      scrollWheelEvent2Source: wheelSource, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)
+    event?.location = point
+    event?.flags = flags
+    if wheelSource == nil { InjectedInput.mark(event) }
+    return event
   }
 
   func releaseAll() {

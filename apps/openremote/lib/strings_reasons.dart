@@ -31,8 +31,8 @@ const _reasons = <String, String>{
   '被控端无法启动视频编码器': 'The host could not start a video encoder',
   '被控端无法采集屏幕画面': 'The host could not capture its screen',
   '被控端出错，连接已断开': 'The host ran into an error and disconnected',
-  '服务器没有开启中转，请关闭“优先使用中转线路”后重试':
-      'The server has no relay. Turn off "Prefer relay" and try again',
+  '服务器没有开启中转，请关闭“仅使用中转线路”后重试':
+      'The server has no relay. Turn off "Always use relay" and try again',
   '登录已失效，请重新登录': 'Your sign-in has expired. Sign in again',
   '登录已失效': 'Your sign-in has expired',
   '账号登录已失效': 'Your sign-in has expired',
@@ -61,6 +61,8 @@ const _reasons = <String, String>{
   '缺少连接信息': 'Connection details are missing',
   '信令服务器不支持指定安全中转': 'The server does not support choosing the relay',
   '服务器未配置可用的 TURN 中转': 'The server has no relay',
+  '服务器已禁用中继': 'The server has disabled relay',
+  '当前账号不允许使用中继': 'Relay is not allowed for this account',
   '无法连接服务器': 'Could not reach the server',
   '无法连接信令服务器': 'Could not reach the server',
   '设备不存在或已离线': 'The device is offline or no longer exists',

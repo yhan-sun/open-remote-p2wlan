@@ -154,6 +154,8 @@ void main() {
         await tester.tap(find.text('网络'));
         await tester.pumpAndSettle();
         expect(find.text('服务器'), findsOneWidget);
+        expect(find.text('仅使用中转线路'), findsOneWidget);
+        expect(find.textContaining('仅通过服务器中继连接'), findsOneWidget);
         expect(state.preferRelay, isFalse);
         await tester.tap(find.byType(ORSwitch).last);
         await tester.pumpAndSettle();

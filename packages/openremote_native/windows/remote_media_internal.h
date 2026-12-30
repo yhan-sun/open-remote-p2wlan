@@ -55,13 +55,27 @@ class Foundation {
  public:
   Foundation() {
     com_ = SUCCEEDED(::CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-    mf_ = SUCCEEDED(::MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    if (Available()) mf_ = SUCCEEDED(::MFStartup(MF_VERSION, MFSTARTUP_LITE));
   }
   ~Foundation() {
     if (mf_) ::MFShutdown();
     if (com_) ::CoUninitialize();
   }
   bool ok() const { return mf_; }
+  // Probed before any delay-loaded mfplat.dll call so Windows N/KN editions
+  // without Media Feature Pack degrade cleanly instead of raising a delay-load SEH.
+  static bool Available() {
+    static const bool present = [] {
+      HMODULE mod = ::LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      if (!mod) mod = ::LoadLibraryW(L"mfplat.dll");
+      if (!mod) return false;
+      const bool ok = ::GetProcAddress(mod, "MFStartup") != nullptr &&
+                      ::GetProcAddress(mod, "MFCreateDXGIDeviceManager") != nullptr;
+      ::FreeLibrary(mod);
+      return ok;
+    }();
+    return present;
+  }
 
  private:
   bool com_ = false;

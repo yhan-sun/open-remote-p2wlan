@@ -8,6 +8,7 @@ part of 'phone_session.dart';
 class _StatusOverlay extends StatelessWidget {
   const _StatusOverlay({
     super.key,
+    required this.contentInset,
     required this.deviceName,
     required this.phase,
     required this.error,
@@ -20,6 +21,7 @@ class _StatusOverlay extends StatelessWidget {
     this.connected = false,
   });
 
+  final EdgeInsets contentInset;
   final String deviceName;
   final RemotePhase phase;
   final String? error;
@@ -57,8 +59,11 @@ class _StatusOverlay extends StatelessWidget {
           RemotePhase.preparingVideo => s.preparingRemoteVideo,
           _ => '',
         };
-    return ColoredBox(
+    // Dim the entire stage behind the floating dock. Only the foreground
+    // needs to clear the controls and display cutouts.
+    return Container(
       color: Colors.black.withValues(alpha: 0.62),
+      padding: contentInset,
       child: Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: ORSpace.xl),
@@ -221,14 +226,11 @@ class _RemoteDesktop extends StatelessWidget {
               ),
             ),
           if (privacy)
-            ColoredBox(
-              color: Colors.black.withValues(alpha: 0.35),
-              child: Center(
-                child: Icon(
-                  AppIcons.shield,
-                  color: Colors.white.withValues(alpha: 0.5),
-                  size: w * 0.06,
-                ),
+            Center(
+              child: Icon(
+                AppIcons.shield,
+                color: Colors.white.withValues(alpha: 0.5),
+                size: w * 0.06,
               ),
             ),
         ],

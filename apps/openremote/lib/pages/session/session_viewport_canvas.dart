@@ -96,6 +96,7 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
       if (_canControl) _sendInput({'kind': 'move-relative', 'dx': dx, 'dy': dy});
     },
     onTransition: _onPointerLockTransition,
+    onLockFailed: () => _showPointerLockNotice(PointerLockNotice.failed),
   );
   Timer? _pointerLockNoticeTimer;
   PointerLockNotice? _pointerLockNotice;
@@ -242,13 +243,18 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
     );
   }
 
+  Future<bool> lockPointer() {
+    if (!_canLockPointer) return Future.value(false);
+    focusCanvas();
+    return _acquirePointerLock();
+  }
+
   void _togglePointerLock() {
     if (!_pointerLock.supported || widget.shared.localCursor) return;
     if (_pointerLock.locked || _pointerLock.pending) {
       _pointerLock.unlock(reason: PointerLockReason.manual);
-    } else if (_canLockPointer) {
-      if (!_focus.hasFocus) _focus.requestFocus();
-      unawaited(_acquirePointerLock());
+    } else {
+      unawaited(lockPointer());
     }
   }
 

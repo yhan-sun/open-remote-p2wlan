@@ -107,6 +107,18 @@ List<(String, Map<String, Object>)> sampleEvents() {
     'virtual': 1,
     'screens': 2,
   });
+  add('display_change', {
+    'state': 'failed',
+    'displayStage': 'rollback',
+    'code': 1610,
+    'pathCount': 2,
+    'modeCount': 4,
+  });
+  add('display_change', {
+    'state': 'failed',
+    'displayStage': 'snapshot_query',
+    'code': 5,
+  });
   add('power_change', {'state': 'thermal', 'level': 2});
   // A failed connection must be diagnosable from the exported log alone.
   add('viewer_start', {'attempt': 1});
@@ -317,6 +329,50 @@ void main() {
       Duration.zero,
     ).finish(const Duration(seconds: 1), 'local_close');
     expect(value, {'durationMs': 1000, 'role': 'viewer', 'why': 'local_close'});
+  });
+
+  test('render windows pair receive and output rates with the worst output sample', () {
+    final events = <(String, Map<String, Object>)>[];
+    final summary = ViewerSummary((event, kv) => events.add((event, kv)), Duration.zero);
+    void sample(int seconds, num gap, {bool? full, num? fps}) {
+      final now = Duration(seconds: seconds);
+      if (fps != null) summary.observe({'kind': 'route', 'videoFps': fps}, now);
+      summary.observe({
+        'kind': 'local-frame-stats',
+        'nativeActive': true,
+        'outputFps': 67.5,
+        'largestOutputGapMs': gap,
+        'fullScreen': poison,
+      }, now, fullScreen: full);
+    }
+
+    sample(1, 12, fps: 60);
+    sample(3, 108.8, full: true, fps: 120);
+    sample(11, 14, full: false, fps: 118);
+    expect(events, hasLength(2));
+    expect(events.last.$1, 'render_rate');
+    expect(events.last.$2, {
+      'atMs': 11000, 'fps100': 11900, 'output100': 6750, 'native': 1,
+      'outputMaxGapMs': 109, 'gapSampleAtMs': 3000, 'gapFullScreen': 1,
+    });
+    sample(12, double.nan);
+    sample(13, double.infinity);
+    sample(21, -1);
+    expect(events.last.$2, {'atMs': 21000, 'output100': 6750, 'native': 1});
+    sample(31, 25);
+    expect(events.last.$2['outputMaxGapMs'], 25);
+    expect(events.last.$2, isNot(contains('gapFullScreen')));
+    sample(32, 152, full: false);
+    summary.finish(const Duration(seconds: 33), 'local_close');
+    final tail = events[events.length - 2];
+    expect(tail.$1, 'render_rate');
+    expect(tail.$2['outputMaxGapMs'], 152);
+    expect(tail.$2['gapSampleAtMs'], 32000);
+    expect(tail.$2['gapFullScreen'], 0);
+    expect(tail.$2, isNot(contains('renderMaxGapMs')));
+    expect(events.last.$1, 'session_summary');
+    expect(events.last.$2, isNot(contains('outputMaxGapMs')));
+    expect(events.toString(), isNot(contains(poison)));
   });
 
   test('logs native_display transitions and native flag on mobile and desktop', () {
