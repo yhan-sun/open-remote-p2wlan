@@ -38,7 +38,8 @@ if [ -n "$GO" ]; then
       -target "$arch-apple-macosx12.0" -o "$DERIVED_FILE_DIR/login-media-$arch" \
       "$SRCROOT/LoginScreen.swift" "$native/RemoteFrame.swift" "$native/RemoteTrace.swift" \
       "$native/FrameLatency.swift" "$native/RemoteVideo.swift" "$native/AV1VideoDecoder.swift" \
-      "$native/InputInjector.swift" "$native/RelativeCursorGeometry.swift" "$native/CapsLockEvent.swift"
+      "$native/InputInjector.swift" "$native/RelativeCursorGeometry.swift" "$native/CapsLockEvent.swift" \
+      "$native/CapsLockSupport.swift"
     media_parts="$media_parts $DERIVED_FILE_DIR/login-media-$arch"
     goarch="$arch"
     [ "$arch" = "x86_64" ] && goarch="amd64"

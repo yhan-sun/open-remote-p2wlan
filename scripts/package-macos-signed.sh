@@ -36,7 +36,6 @@ if [ -z "$keychain" ]; then
   security unlock-keychain -p "$keychain_password" "$keychain"
   security import "$p12" -k "$keychain" -P "$(cat "$password_file")" -T /usr/bin/codesign >/dev/null
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
-  security add-trusted-cert -r trustRoot -k "$keychain" "$cert_pem" >/dev/null
   cleanup_keychain="$keychain"
   trap 'security delete-keychain "$cleanup_keychain" 2>/dev/null || true' EXIT
 fi
